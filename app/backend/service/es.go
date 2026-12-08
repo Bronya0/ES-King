@@ -96,6 +96,7 @@ func (es *ESService) SetConnect(conn types.Connect) string {
 	}
 	es.mu.Lock()
 	defer es.mu.Unlock()
+	closeESClient(es.Client)
 	saved := conn
 	es.ConnectObj = &saved
 	es.Client = client
@@ -109,6 +110,7 @@ func (es *ESService) TestClient(conn types.Connect) string {
 	if err != nil {
 		return err.Error()
 	}
+	defer closeESClient(client)
 	resp, err := client.R().Get(conn.Host + HealthApi)
 	if err != nil {
 		return err.Error()

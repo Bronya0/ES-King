@@ -73,6 +73,7 @@ func buildESClient(conn apptypes.Connect, budget time.Duration, shareBudget bool
 		if shareBudget {
 			left := time.Until(deadline)
 			if left <= 0 {
+				sess.destroy()
 				return nil, errors.New("Kerberos 登录超时")
 			}
 			httpClient.SetTimeout(left)
@@ -193,6 +194,7 @@ type krbMint struct {
 
 type krbSession struct {
 	mu       sync.Mutex
+	dead     bool
 	epoch    int
 	cl       *client.Client
 	spn      string
@@ -247,7 +249,20 @@ func newKrbSession(conn apptypes.Connect, budget time.Duration) (*krbSession, er
 	return sess, nil
 }
 
+func (s *krbSession) destroy() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dead = true
+	if s.cl != nil {
+		s.cl.Destroy()
+		s.cl = nil
+	}
+}
+
 func (s *krbSession) loginLocked() error {
+	if s.dead {
+		return errors.New("Kerberos 连接已关闭")
+	}
 	// FAST 需要另一套密钥做装甲，keytab 登录在多数 KDC 上必须关掉。
 	cl := client.NewWithKeytab(s.username, s.realm, s.kt, s.cfg, client.DisablePAFXFAST(true))
 	if err := loginWithin(cl, s.budget); err != nil {
@@ -263,6 +278,9 @@ func (s *krbSession) loginLocked() error {
 func (s *krbSession) mint() (krbMint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dead {
+		return krbMint{}, errors.New("Kerberos 连接已关闭")
+	}
 	if s.cl == nil {
 		if err := s.loginLocked(); err != nil {
 			return krbMint{}, err
@@ -285,6 +303,9 @@ func (s *krbSession) mint() (krbMint, error) {
 func (s *krbSession) refresh(seen int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dead {
+		return errors.New("Kerberos 连接已关闭")
+	}
 	if s.epoch != seen {
 		return nil
 	}
@@ -297,6 +318,16 @@ func (s *krbSession) refresh(seen int) error {
 	}
 	s.epoch++
 	return nil
+}
+
+func closeESClient(c *resty.Client) {
+	if c == nil || c.GetClient() == nil {
+		return
+	}
+	tr, ok := c.GetClient().Transport.(*krbTransport)
+	if ok && tr != nil && tr.sess != nil {
+		tr.sess.destroy()
+	}
 }
 
 func attachKrb(c *resty.Client, sess *krbSession) {
