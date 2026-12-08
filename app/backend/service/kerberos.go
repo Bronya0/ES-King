@@ -32,6 +32,8 @@ import (
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/jcmturner/gofork/encoding/asn1"
+	"github.com/jcmturner/gokrb5/v8/asn1tools"
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/crypto"
@@ -106,18 +108,51 @@ func splitPrincipal(raw string) (name, realm string, err error) {
 	return name, realm, nil
 }
 
-// kerberosSPN 只取 URL 的主机名。GetServiceTicket 要的是 HTTP/域名，
-// realm 用客户端 principal 的 realm，不写进这串名字，避免再追加一次。
-func kerberosSPN(raw string) (string, error) {
+type clusterOrigin struct {
+	scheme string
+	host   string
+	port   string
+}
+
+func parseClusterURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", errors.New("Kerberos 连接请填写 协议://域名:端口")
+		return nil, errors.New("Kerberos 连接请填写 协议://域名:端口")
 	}
 	host := u.Hostname()
 	if net.ParseIP(host) != nil {
-		return "", fmt.Errorf("Kerberos 连接的主机必须是域名，不能是 IP：%s", host)
+		return nil, fmt.Errorf("Kerberos 连接的主机必须是域名，不能是 IP：%s", host)
 	}
-	return "HTTP/" + host, nil
+	return u, nil
+}
+
+func canonicalPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func originOf(u *url.URL) clusterOrigin {
+	return clusterOrigin{
+		scheme: strings.ToLower(u.Scheme),
+		host:   strings.ToLower(u.Hostname()),
+		port:   canonicalPort(u),
+	}
+}
+
+// kerberosSPN 只取 URL 的主机名。GetServiceTicket 要的是 HTTP/域名，
+// realm 用客户端 principal 的 realm，不写进这串名字，避免再追加一次。
+// origin 核对每一跳的协议、主机和端口。https 的 443、http 的 80 视为未写端口。
+func kerberosSPN(raw string) (string, clusterOrigin, error) {
+	u, err := parseClusterURL(raw)
+	if err != nil {
+		return "", clusterOrigin{}, err
+	}
+	return "HTTP/" + u.Hostname(), originOf(u), nil
 }
 
 func resolveKrb5Config(explicit string) (string, error) {
@@ -190,6 +225,8 @@ type krbMint struct {
 	header string
 	epoch  int
 	key    types.EncryptionKey
+	ctime  time.Time
+	cusec  int
 }
 
 type krbSession struct {
@@ -198,6 +235,7 @@ type krbSession struct {
 	epoch    int
 	cl       *client.Client
 	spn      string
+	origin   clusterOrigin
 	username string
 	realm    string
 	kt       *keytab.Keytab
@@ -210,7 +248,7 @@ func newKrbSession(conn apptypes.Connect, budget time.Duration) (*krbSession, er
 	if err != nil {
 		return nil, err
 	}
-	spn, err := kerberosSPN(conn.Host)
+	spn, origin, err := kerberosSPN(conn.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +273,7 @@ func newKrbSession(conn apptypes.Connect, budget time.Duration) (*krbSession, er
 	}
 	sess := &krbSession{
 		spn:      spn,
+		origin:   origin,
 		username: name,
 		realm:    realm,
 		kt:       kt,
@@ -286,18 +325,56 @@ func (s *krbSession) mint() (krbMint, error) {
 			return krbMint{}, err
 		}
 	}
-	req, err := http.NewRequest(http.MethodGet, "http://localhost/", nil)
-	if err != nil {
-		return krbMint{}, err
-	}
-	if err := spnego.SetSPNEGOHeader(s.cl, req, s.spn); err != nil {
-		return krbMint{}, fmt.Errorf("生成 Negotiate 票失败: %v", err)
-	}
-	_, key, err := s.cl.GetServiceTicket(s.spn)
+	tkt, key, err := s.cl.GetServiceTicket(s.spn)
 	if err != nil {
 		return krbMint{}, fmt.Errorf("获取服务票失败: %v", err)
 	}
-	return krbMint{header: req.Header.Get("Authorization"), epoch: s.epoch, key: key}, nil
+	// SetSPNEGOHeader 把 GSS 标志写死成 integ 和 conf。这里自己组，带上 mutual，不委派 TGT。
+	tok, err := spnego.NewKRB5TokenAPREQ(s.cl, tkt, key, []int{
+		gssapi.ContextFlagMutual,
+		gssapi.ContextFlagInteg,
+		gssapi.ContextFlagConf,
+	}, nil)
+	if err != nil {
+		return krbMint{}, fmt.Errorf("生成 Negotiate 票失败: %v", err)
+	}
+	ap := tok.APReq
+	if err := ap.DecryptAuthenticator(key); err != nil {
+		return krbMint{}, fmt.Errorf("生成 Negotiate 票失败: %v", err)
+	}
+	header, err := wrapNegotiate(tok)
+	if err != nil {
+		return krbMint{}, err
+	}
+	return krbMint{
+		header: header,
+		epoch:  s.epoch,
+		key:    key,
+		ctime:  ap.Authenticator.CTime,
+		cusec:  ap.Authenticator.Cusec,
+	}, nil
+}
+
+func wrapNegotiate(tok spnego.KRB5Token) (string, error) {
+	mtb, err := tok.Marshal()
+	if err != nil {
+		return "", fmt.Errorf("生成 Negotiate 票失败: %v", err)
+	}
+	init := spnego.NegTokenInit{
+		MechTypes:      []asn1.ObjectIdentifier{gssapi.OIDKRB5.OID()},
+		MechTokenBytes: mtb,
+	}
+	// NegTokenInit 自己的首字节是 0xA0。Java GSSHeader 只认外层 application 0（0x60）加 SPNEGO OID。
+	tb, err := init.Marshal()
+	if err != nil {
+		return "", fmt.Errorf("生成 Negotiate 票失败: %v", err)
+	}
+	hb, err := asn1.Marshal(gssapi.OIDSPNEGO.OID())
+	if err != nil {
+		return "", fmt.Errorf("生成 Negotiate 票失败: %v", err)
+	}
+	raw := asn1tools.AddASNAppTag(append(hb, tb...), 0)
+	return "Negotiate " + base64.StdEncoding.EncodeToString(raw), nil
 }
 
 func (s *krbSession) refresh(seen int) error {
@@ -343,7 +420,21 @@ type krbTransport struct {
 	sess *krbSession
 }
 
+func (t *krbTransport) allow(req *http.Request) error {
+	u := req.URL
+	if u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("Kerberos 拒绝跨源重定向：请求地址不是配置的集群")
+	}
+	if originOf(u) != t.sess.origin {
+		return fmt.Errorf("Kerberos 拒绝跨源重定向：%s", u.String())
+	}
+	return nil
+}
+
 func (t *krbTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.allow(req); err != nil {
+		return nil, err
+	}
 	getBody, err := replayBody(req)
 	if err != nil {
 		return nil, err
@@ -371,7 +462,7 @@ func (t *krbTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if err := verifyMutual(resp.Header, minted.key); err != nil {
+		if err := verifyMutual(resp.Header, minted.key, minted.ctime, minted.cusec); err != nil {
 			resp.Body.Close()
 			return nil, err
 		}
@@ -445,26 +536,23 @@ func decodeNegotiate(b64 string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(b64)
 }
 
-func verifyMutual(h http.Header, key types.EncryptionKey) error {
+func verifyMutual(h http.Header, key types.EncryptionKey, ctime time.Time, cusec int) error {
 	b64 := negotiateToken(h)
 	if b64 == "" {
-		return nil
+		return errors.New("服务端没有返回对得上这次请求的 AP-REP")
 	}
 	raw, err := decodeNegotiate(b64)
 	if err != nil {
 		return fmt.Errorf("服务端 Negotiate 令牌无法解析: %v", err)
 	}
-	isInit, tok, err := spnego.UnmarshalNegToken(raw)
-	if err != nil {
+	var st spnego.SPNEGOToken
+	if err := st.Unmarshal(raw); err != nil {
 		return fmt.Errorf("服务端 Negotiate 令牌无法解析: %v", err)
 	}
-	if isInit {
+	if !st.Resp {
 		return errors.New("服务端 Negotiate 令牌不是响应")
 	}
-	resp, ok := tok.(spnego.NegTokenResp)
-	if !ok {
-		return errors.New("服务端 Negotiate 令牌不是响应")
-	}
+	resp := st.NegTokenResp
 	if len(resp.SupportedMech) > 0 &&
 		!resp.SupportedMech.Equal(gssapi.OIDKRB5.OID()) &&
 		!resp.SupportedMech.Equal(gssapi.OIDMSLegacyKRB5.OID()) {
@@ -477,14 +565,14 @@ func verifyMutual(h http.Header, key types.EncryptionKey) error {
 		return errors.New("服务端要求 MIC，当前不支持")
 	}
 	if len(resp.ResponseToken) == 0 {
-		return nil
+		return errors.New("服务端没有返回对得上这次请求的 AP-REP")
 	}
 	var kt spnego.KRB5Token
 	if err := kt.Unmarshal(resp.ResponseToken); err != nil {
 		return fmt.Errorf("服务端票据无法解析: %v", err)
 	}
 	if !kt.IsAPRep() {
-		return errors.New("服务端票据不是 AP-REP")
+		return errors.New("服务端没有返回对得上这次请求的 AP-REP")
 	}
 	plain, err := crypto.DecryptEncPart(kt.APRep.EncPart, key, uint32(keyusage.AP_REP_ENCPART))
 	if err != nil {
@@ -493,6 +581,9 @@ func verifyMutual(h http.Header, key types.EncryptionKey) error {
 	var part messages.EncAPRepPart
 	if err := part.Unmarshal(plain); err != nil {
 		return fmt.Errorf("服务端票据校验失败: %v", err)
+	}
+	if !part.CTime.Equal(ctime) || part.Cusec != cusec {
+		return errors.New("服务端没有返回对得上这次请求的 AP-REP")
 	}
 	return nil
 }
