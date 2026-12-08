@@ -773,13 +773,14 @@ const importDocs = async () => {
     message.warning(t('docs.selectIndexFirst'))
     return
   }
-  let docsArray
+  let docsJSON
   try {
     if (importFormat.value === 'csv') {
-      docsArray = csvToDocs(importData.value)
+      docsJSON = JSON.stringify(csvToDocs(importData.value))
     } else {
-      docsArray = JSON.parse(importData.value)
-      if (!Array.isArray(docsArray)) {
+      // Validate without serializing JavaScript Numbers back into the payload.
+      docsJSON = importData.value
+      if (!Array.isArray(JSON.parse(docsJSON))) {
         message.error(t('docs.needJsonArray'))
         return
       }
@@ -790,7 +791,7 @@ const importDocs = async () => {
   }
   importLoading.value = true
   try {
-    const res = await BulkImport(importIndex.value, JSON.stringify(docsArray))
+    const res = await BulkImport(importIndex.value, docsJSON)
     if (res.err !== "") {
       message.error(res.err)
       return

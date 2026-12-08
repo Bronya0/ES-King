@@ -20,7 +20,18 @@
     <n-flex vertical>
       <n-flex align="center">
         <h2>{{ t('conn.title') }}</h2>
-        <n-text>{{ t('common.total', { count: esNodes.length }) }}</n-text>
+        <n-text>{{ searchTerms.length
+          ? t('conn.searchCount', { shown: filteredNodes.length, total: esNodes.length })
+          : t('common.total', { count: esNodes.length }) }}</n-text>
+        <n-input
+            v-model:value="searchText"
+            class="conn-search-input"
+            clearable
+            :placeholder="t('conn.quickSearch')"
+            :input-props="{ 'aria-label': t('conn.quickSearch') }"
+        >
+          <template #prefix><n-icon :component="SearchOutlined"/></template>
+        </n-input>
         <n-button @click="addNewNode" :render-icon="renderIcon(AddFilled)">{{ t('conn.addCluster') }}</n-button>
         <n-button @click="triggerImport" :render-icon="renderIcon(FileUploadOutlined)">{{ t('conn.importConn') }}</n-button>
         <n-button @click="exportConn" :render-icon="renderIcon(FileDownloadOutlined)">{{ t('conn.exportConn') }}</n-button>
@@ -29,13 +40,17 @@
       </n-flex>
       <n-spin :show="spin_loading" :description="t('app.connecting')">
 
-        <n-grid :x-gap="12" :y-gap="12" :cols="4">
-          <n-gi v-for="node in esNodes" :key="node.id">
-            <n-card :title="node.name" @click="selectNode(node)" hoverable class="conn_card"
+        <n-empty v-if="searchTerms.length && !filteredNodes.length" :description="t('conn.noSearchResults')"/>
+        <n-grid v-else :x-gap="12" :y-gap="12" cols="1 520:2 780:3 1040:4" responsive="self">
+          <n-gi v-for="node in filteredNodes" :key="node.id">
+            <n-card @click="selectNode(node)" hoverable class="conn_card"
                     :class="{ conn_card_selected: selectedNodeId === node.id }">
 
+              <template #header>
+                <n-ellipsis>{{ node.name }}</n-ellipsis>
+              </template>
               <template #header-extra>
-                <n-space size="small">
+                <n-space size="small" :wrap="false">
                   <n-tag v-if="selectedNodeId === node.id" type="success" size="small" round>
                     {{ t('conn.connected') }}
                   </n-tag>
@@ -52,7 +67,7 @@
                   </n-popconfirm>
                 </n-space>
               </template>
-              <n-text>{{ node.host }}</n-text>
+              <n-ellipsis>{{ node.host }}</n-ellipsis>
             </n-card>
           </n-gi>
         </n-grid>
@@ -118,8 +133,9 @@ import { useI18n } from 'vue-i18n'
 import {computed, onMounted, ref} from 'vue'
 import {useDialog, useMessage} from 'naive-ui'
 import {download_file, renderIcon} from "../utils/common";
-import {AddFilled, FileDownloadOutlined, FileUploadOutlined} from "@vicons/material";
+import {AddFilled, FileDownloadOutlined, FileUploadOutlined, SearchOutlined} from "@vicons/material";
 import emitter from "../utils/eventBus";
+import {activeConnectionId} from "../utils/connection";
 import {SetConnect, TestClient} from "../../wailsjs/go/service/ESService";
 import {GetConfig, SaveConfig} from "../../wailsjs/go/config/AppConfig";
 
@@ -130,6 +146,20 @@ const message = useMessage()
 const dialog = useDialog()
 
 const esNodes = ref([])
+const searchText = ref('')
+const searchTerms = computed(() => searchText.value.trim().toLowerCase().split(/\s+/).filter(Boolean))
+const searchableNodes = computed(() => esNodes.value.map(node => ({
+  node,
+  // Keep full values for matching; visual ellipsis never changes them. Do not index passwords.
+  text: [node.name, node.host, node.username, node.caCert,
+    node.caCert ? t('conn.caCert') : '',
+    node.useSSL ? `ssl tls ${t('conn.useSSL')}` : '',
+    node.skipSSLVerify ? t('conn.skipSSLVerify') : '',
+  ].join(' ').toLowerCase(),
+})))
+const filteredNodes = computed(() => searchTerms.value.length
+  ? searchableNodes.value.filter(({text}) => searchTerms.value.every(term => text.includes(term))).map(({node}) => node)
+  : esNodes.value)
 
 const selectedNodeId = ref(null)
 
@@ -162,9 +192,14 @@ onMounted(() => {
 
 const refreshNodeList = async () => {
   spin_loading.value = true
-  const config = await GetConfig()
-  esNodes.value = config.connects.filter(node => node.name !== null && node.name !== "")
-  spin_loading.value = false
+  try {
+    const config = await GetConfig()
+    esNodes.value = (config.connects || []).filter(node => node.name)
+  } catch (e) {
+    message.error(e.message)
+  } finally {
+    spin_loading.value = false
+  }
 }
 
 function editNode(node) {
@@ -179,54 +214,50 @@ const addNewNode = async () => {
   showEditDrawer.value = true
 }
 
-const saveNode = async () => {
-  formRef.value?.validate(async (errors) => {
-    if (!errors) {
-
-      const config = await GetConfig()
-      // edit
-      if (isEditing.value) {
-        const index = esNodes.value.findIndex(node => node.id === currentNode.value.id)
-        if (index !== -1) {
-          esNodes.value[index] = {...currentNode.value}
-        }
-      } else {
-        // add
-        const newId = Math.max(...esNodes.value.map(node => node.id), 0) + 1
-        esNodes.value.push({...currentNode.value, id: newId})
-      }
-
-      // 保存
-      config.connects = esNodes.value
-      const err = await SaveConfig(config)
-      if (err !== "") {
-        message.error(t('common.saveFailed', { msg: err }))
-        return
-      }
-      showEditDrawer.value = false
-
-      await refreshNodeList()
-      message.success(t('common.saveSuccess'))
-    } else {
-      message.error(t('common.fillRequired'))
+const saveConnections = async (next) => {
+  if (spin_loading.value) return false
+  spin_loading.value = true
+  try {
+    const err = await SaveConfig({connects: next})
+    if (err !== "") {
+      message.error(t('common.saveFailed', { msg: err }))
+      return false
     }
-  })
+    esNodes.value = next
+    return true
+  } catch (e) {
+    message.error(t('common.saveFailed', { msg: e.message }))
+    return false
+  } finally {
+    spin_loading.value = false
+  }
+}
+
+const nextConnectionId = (nodes) => nodes.reduce((max, node) => Math.max(max, node.id), 0) + 1
+
+const saveNode = async () => {
+  if (!formRef.value || spin_loading.value) return
+  try {
+    await formRef.value.validate()
+  } catch {
+    message.error(t('common.fillRequired'))
+    return
+  }
+  const node = {...currentNode.value}
+  const next = isEditing.value
+    ? esNodes.value.map(existing => existing.id === node.id ? node : existing)
+    : [...esNodes.value, {...node, id: nextConnectionId(esNodes.value)}]
+  if (await saveConnections(next)) {
+    showEditDrawer.value = false
+    message.success(t('common.saveSuccess'))
+  }
 }
 
 const deleteNode = async (id) => {
-  esNodes.value = esNodes.value.filter(node => node.id !== id)
-  const config = await GetConfig()
-  config.connects = esNodes.value
-  const err = await SaveConfig(config)
-  if (err !== "") {
-    message.error(t('common.saveFailed', { msg: err }))
-    await refreshNodeList()
-    return
-  }
+  if (!await saveConnections(esNodes.value.filter(node => node.id !== id))) return
   if (selectedNodeId.value === id) {
     selectedNodeId.value = null
   }
-  await refreshNodeList()
   message.success(t('common.saveSuccess'))
 }
 
@@ -325,7 +356,8 @@ const onImportFileChange = async (e) => {
   })
 
   // 同名连接直接更新覆盖；空字段保留原值（如"不包含密码"导出的文件不会清掉已保存的密码）
-  const byName = new Map(esNodes.value.map(node => [node.name, node]))
+  const next = esNodes.value.map(node => ({...node}))
+  const byName = new Map(next.map(node => [node.name, node]))
   const toAdd = []
   let updated = 0
   for (const raw of valid) {
@@ -355,21 +387,11 @@ const onImportFileChange = async (e) => {
     }
   }
 
-  let nextId = Math.max(...esNodes.value.map(node => node.id), 0)
+  let nextId = nextConnectionId(next)
   for (const node of toAdd) {
-    nextId += 1
-    esNodes.value.push({...node, id: nextId})
+    next.push({...node, id: nextId++})
   }
-
-  const config = await GetConfig()
-  config.connects = esNodes.value
-  const err = await SaveConfig(config)
-  if (err !== "") {
-    message.error(t('common.saveFailed', { msg: err }))
-    await refreshNodeList()
-    return
-  }
-  await refreshNodeList()
+  if (!await saveConnections(next)) return
   if (toAdd.length) {
     message.success(t('conn.importSuccess', { count: toAdd.length, updated }))
   } else {
@@ -401,24 +423,30 @@ const test_connect = async () => {
   })
 }
 const selectNode = async (node) => {
+  if (spin_loading.value) return
   spin_loading.value = true
-
+  const args = [node.host, node.username, node.password, node.caCert, node.useSSL, node.skipSSLVerify]
   try {
-    const res = await TestClient(node.host, node.username, node.password, node.caCert, node.useSSL, node.skipSSLVerify)
-    if (res !== "") {
-      message.error(t('conn.connectFailed', { msg: res }))
-    } else {
-      await SetConnect(node.name, node.host, node.username, node.password, node.caCert, node.useSSL, node.skipSSLVerify)
-      selectedNodeId.value = node.id
-      message.success(t('conn.connectSuccess'))
-      emitter.emit('menu_select', "节点")
-      emitter.emit('selectNode', node)
+    const err = await TestClient(...args)
+    if (err !== "") {
+      message.error(t('conn.connectFailed', { msg: err }))
+      return
     }
+    const result = await SetConnect(node.name, ...args)
+    if (result.err !== "") {
+      message.error(t('conn.connectFailed', { msg: result.err }))
+      return
+    }
+    activeConnectionId.value = result.connectionId
+    selectedNodeId.value = node.id
+    message.success(t('conn.connectSuccess'))
+    emitter.emit('menu_select', "节点")
+    emitter.emit('selectNode', node)
   } catch (e) {
     message.error(e.message)
+  } finally {
+    spin_loading.value = false
   }
-  spin_loading.value = false
-
 }
 </script>
 
@@ -455,23 +483,22 @@ const selectNode = async (node) => {
   background-color: rgba(24, 160, 88, .05);
 }
 
-/* 卡片头部窄的时候：标题整行显示（超长用省略号），按钮自动换到下一行右对齐，
-   避免标题被挤成一个字一行、把卡片撑高。
-   naive 的卡片样式是运行时注入、优先级相当或更高，所以这两条要 !important 才能盖住；
-   flex-basis 必须是 auto：naive 默认的 flex:1 基准宽度是 0，会让标题被当成 0 宽而跟按钮挤在同一行 */
+.conn-search-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  max-width: 380px;
+}
+
 .conn_card .n-card-header {
-  flex-wrap: wrap !important;
-  row-gap: 6px;
+  flex-wrap: nowrap;
+  column-gap: 8px;
 }
 
 .conn_card .n-card-header__main {
-  flex: 1 1 auto !important;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
 }
 
 .conn_card .n-card-header__extra {
-  margin-left: auto;
+  flex: none;
 }
 </style>

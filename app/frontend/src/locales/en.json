@@ -21,6 +21,7 @@
     "about": "About"
   },
   "common": {
+    "clusterChanged": "The cluster changed. Select the operation target again.",
     "total": "{count} in total",
     "refresh": "Refresh",
     "cancel": "Cancel",
@@ -57,6 +58,9 @@
     "checkFailed": "Cannot connect to GitHub, check update failed"
   },
   "conn": {
+    "quickSearch": "Search by name, address, username, etc.",
+    "searchCount": "Showing {shown} of {total} connections",
+    "noSearchResults": "No matching connections",
     "title": "Cluster",
     "addCluster": "Add Cluster",
     "testConnection": "Test Connection",

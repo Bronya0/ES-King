@@ -21,9 +21,9 @@ import (
 	"app/backend/common"
 	"app/backend/types"
 	"context"
-	"fmt"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"gopkg.in/yaml.v3"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -39,55 +39,84 @@ func (a *AppConfig) Start(ctx context.Context) {
 	a.ctx = ctx
 }
 
-func (a *AppConfig) GetConfig() *types.Config {
-	var defaultConfig = &types.Config{
+func defaultConfig() *types.Config {
+	return &types.Config{
 		Width:    common.Width,
 		Height:   common.Height,
 		Language: common.Language,
 		Theme:    common.Theme,
 		Connects: make([]types.Connect, 0),
 	}
-	configPath := a.getConfigPath()
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return defaultConfig
-	}
-	err = yaml.Unmarshal(data, defaultConfig)
-	if err != nil {
-		return defaultConfig
-	}
-	return defaultConfig
 }
 
-func (a *AppConfig) SaveConfig(config *types.Config) string {
+func readConfig(path string) (*types.Config, error) {
+	config := defaultConfig()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return config, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := yaml.Unmarshal(data, config); err != nil {
+		return nil, err
+	}
+	if config.Connects == nil {
+		config.Connects = []types.Connect{}
+	}
+	return config, nil
+}
+
+func (a *AppConfig) GetConfig() *types.Config {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	configPath := a.getConfigPath()
-	fmt.Println(configPath)
-
-	data, err := yaml.Marshal(config)
+	config, err := readConfig(a.getConfigPath())
 	if err != nil {
-		return err.Error()
+		log.Println("读取应用配置失败")
+		return defaultConfig()
 	}
-
-	err = os.WriteFile(configPath, data, 0644)
-	if err != nil {
-		return err.Error()
-	}
-	return ""
+	return config
 }
+
+func (a *AppConfig) SaveConfig(update types.ConfigUpdate) string {
+	if (update.Preferences == nil) == (update.Connects == nil) {
+		return "每次只能保存设置或连接列表中的一项"
+	}
+	return a.updateConfig(func(config *types.Config) {
+		if prefs := update.Preferences; prefs != nil {
+			config.Width = prefs.Width
+			config.Height = prefs.Height
+			config.Language = prefs.Language
+			config.Theme = prefs.Theme
+		} else {
+			config.Connects = update.Connects
+		}
+	})
+}
+
 func (a *AppConfig) SaveTheme(theme string) string {
+	return a.updateConfig(func(config *types.Config) {
+		config.Theme = theme
+	})
+}
+
+func (a *AppConfig) updateConfig(update func(*types.Config)) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	config := a.GetConfig()
-	config.Theme = theme
+	path := a.getConfigPath()
+	config, err := readConfig(path)
+	if err != nil {
+		return "无法读取现有配置，未保存更改: " + err.Error()
+	}
+	update(config)
 	data, err := yaml.Marshal(config)
 	if err != nil {
 		return err.Error()
 	}
-	configPath := a.getConfigPath()
-	err = os.WriteFile(configPath, data, 0644)
-	if err != nil {
+	if err := common.WriteFileAtomic(path, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	}); err != nil {
 		return err.Error()
 	}
 	return ""

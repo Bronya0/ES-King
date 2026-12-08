@@ -43,6 +43,7 @@
                     style="--wails-draggable:drag"
                 >
                   <Aside
+                      :collapsed-width="siderWidth"
                       :item-size="menuItemSize"
                       :value="activeItem.key"
                       :options="sideMenuOptions"
@@ -118,7 +119,7 @@ let Theme = shallowRef(lightTheme)
 
 // 收起态侧栏：菜单高亮方块要正方形，所以行高 = 方块边长；
 // 侧栏宽度 = 方块边长 + 左右各 8px（naive 菜单自带的内缩）
-const menuItemSize = 32
+const menuItemSize = 28
 const siderWidth = menuItemSize + 16
 
 // Naive UI locale 映射表

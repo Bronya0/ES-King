@@ -160,6 +160,7 @@ import {
 import {flattenObject, formatTimestamp, renderIcon} from "../utils/common";
 import {GetConfig, GetHistory, SaveHistory} from "../../wailsjs/go/config/AppConfig";
 import emitter from "../utils/eventBus";
+import {activeConnectionId} from "../utils/connection";
 
 import JSONEditor from 'jsoneditor';
 import '../assets/css/jsoneditor.min.css'
@@ -176,9 +177,9 @@ const message = useMessage()
 const method = ref('POST')
 const searchText = ref('')
 const history = ref([])
+let historyWrites = Promise.resolve()
 const editor = ref()
 const response = ref()
-const send_loading = ref(false)
 const showDrawer = ref(false)
 const showHistoryDrawer = ref(false)
 const currentPage = ref(1)
@@ -187,9 +188,14 @@ const showTableView = ref(false)
 const lastResponseText = ref('')
 
 // ==================== 多Tab ====================
+const createTab = (id) => ({
+  id, label: `Tab ${id}`, method: 'POST', path: '', dsl: '', response: '', resultText: '', pending: null,
+})
 let tabSeq = 1
-const tabs = ref([{id: 1, label: 'Tab 1', method: 'POST', path: '', dsl: '', response: ''}])
-const activeTabId = ref(1)
+const tabs = ref([createTab(tabSeq)])
+const activeTabId = ref(tabSeq)
+const activeTab = computed(() => tabs.value.find(tab => tab.id === activeTabId.value))
+const send_loading = computed(() => Boolean(activeTab.value?.pending))
 const urlPath = ref('')
 
 const defaultEndpoints = [
@@ -242,15 +248,7 @@ const handleUrlInput = (val) => {
 }
 
 const addTab = () => {
-  tabSeq += 1
-  tabs.value.push({
-    id: tabSeq,
-    label: `Tab ${tabSeq}`,
-    method: 'POST',
-    path: '',
-    dsl: '',
-    response: '',
-  })
+  tabs.value.push(createTab(++tabSeq))
   activeTabId.value = tabSeq
 }
 
@@ -259,16 +257,7 @@ const closeTab = (tabId) => {
   if (idx === -1) return
   tabs.value.splice(idx, 1)
   if (tabs.value.length === 0) {
-    tabSeq = 1
-    tabs.value.push({
-      id: 1,
-      label: 'Tab 1',
-      method: 'POST',
-      path: '',
-      dsl: '',
-      response: '',
-    })
-    activeTabId.value = 1
+    addTab()
     return
   }
   if (activeTabId.value === tabId) {
@@ -283,38 +272,29 @@ watch(activeTabId, (newId, oldId) => {
     persistToTab(oldId)
   }
   loadTab(newId)
-})
+}, {flush: 'sync'})
+
+const renderTabResponse = (tab) => {
+  response.value?.setText(tab?.response || t('rest.responseResult'))
+  lastResponseText.value = tab?.resultText || ''
+}
 
 const loadTab = (tabId) => {
   const tab = tabs.value.find(item => item.id === tabId)
   if (!tab) return
-  method.value = tab.method || 'POST'
-  urlPath.value = tab.path || ''
-  if (editor.value) {
-    editor.value.setText(tab.dsl || '')
-  }
-  if (response.value) {
-    if (tab.response) {
-      try {
-        response.value.set(JSON.parse(tab.response))
-      } catch {
-        response.value.setText(tab.response)
-      }
-    } else {
-      response.value.setText(t('rest.responseResult'))
-    }
-  }
-  lastResponseText.value = tab.response || ''
+  method.value = tab.method
+  urlPath.value = tab.path
+  editor.value?.setText(tab.dsl)
+  renderTabResponse(tab)
 }
 
-// 把当前编辑器内容保存进对应tab
+// The editors are shared; results and pending requests belong to a specific tab.
 const persistToTab = (tabId) => {
   const tab = tabs.value.find(item => item.id === tabId)
   if (!tab) return
   tab.method = method.value
   tab.path = urlPath.value || ''
-  tab.dsl = editor.value ? editor.value.getText() : (tab.dsl || '')
-  tab.response = lastResponseText.value || ''
+  tab.dsl = editor.value ? editor.value.getText() : tab.dsl
 }
 
 // ==================== 结果表格视图 ====================
@@ -422,10 +402,13 @@ const keywords = [
   {word: 'desc', meta: 'sort'}
 ];
 
-const selectNode = (node) => {
-  response.value.setText(t('rest.responseResult'))
-  lastResponseText.value = ''
-  send_loading.value = false
+const selectNode = () => {
+  for (const tab of tabs.value) {
+    tab.pending = null
+    tab.response = ''
+    tab.resultText = ''
+  }
+  renderTabResponse(activeTab.value)
 }
 
 onMounted(async () => {
@@ -480,7 +463,7 @@ onMounted(async () => {
 
     editor.value.aceEditor.completers = [customCompleter];
 
-    response.value.setText(t('rest.responseResult'))
+    loadTab(activeTabId.value)
   }
 });
 
@@ -495,27 +478,14 @@ const read_history = async () => {
   }
 }
 
-const write_history = async () => {
-  try {
-    if (!Array.isArray(history.value)) {
-      history.value = []
-    }
-    history.value.unshift({
-      timestamp: Date.now(),
-      method: method.value,
-      path: urlPath.value || '',
-      dsl: editor.value ? editor.value.getText() : ''
-    })
-    if (history.value.length > 100) {
-      history.value = history.value.slice(0, 100)
-    }
-    const res = await SaveHistory(history.value)
-    if (res !== "") {
-      message.error(t('rest.saveFailed', { msg: res }))
-    }
-  } catch (e) {
-    message.error(e.message)
-  }
+const write_history = (entry) => {
+  history.value = [entry, ...history.value].slice(0, 100)
+  const entries = history.value.slice()
+  // SaveHistory replaces the file; preserve the order of concurrent tab completions.
+  historyWrites = historyWrites.then(async () => {
+    const err = await SaveHistory(entries)
+    if (err !== "") message.error(t('rest.saveFailed', { msg: err }))
+  }).catch(e => message.error(e.message))
 }
 
 function handleHistoryClick(m, p, d) {
@@ -526,7 +496,7 @@ function handleHistoryClick(m, p, d) {
 }
 
 function themeChange(newTheme) {
-  const new_editor_theme = newTheme.name === 'dark' ? 'ace/theme/monokai' : 'ace/theme/textmate'
+  const new_editor_theme = newTheme === 'dark' ? 'ace/theme/monokai' : 'ace/theme/textmate'
   editor.value?.aceEditor?.setTheme(new_editor_theme)
   response.value?.aceEditor?.setTheme(new_editor_theme)
 }
@@ -540,33 +510,44 @@ const formatDSL = (dsl) => {
 }
 
 const sendRequest = async () => {
-  send_loading.value = true
-  if (response.value) response.value.set({})
+  const tab = activeTab.value
+  if (!tab || tab.pending || !editor.value || !response.value) return
   let path = (urlPath.value || '').trim()
-  if (path && !path.startsWith('/')) {
-    path = '/' + path
-    handleUrlInput(path)
+  if (path && !path.startsWith('/')) path = '/' + path
+  handleUrlInput(path)
+  const request = {
+    timestamp: Date.now(), method: method.value, path, dsl: editor.value.getText(),
   }
+  const connectionId = activeConnectionId.value
+  const pending = Symbol('rest-request')
+  tab.pending = pending
+  tab.response = '{}'
+  tab.resultText = ''
+  persistToTab(tab.id)
+  renderTabResponse(tab)
+  const acceptsResult = () => tab.pending === pending && tabs.value.includes(tab)
+    && connectionId === activeConnectionId.value
+
   try {
-    const dsl = editor.value ? editor.value.getText() : ''
-    const res = await Search(method.value, path, dsl)
+    const res = await Search(request.method, request.path, request.dsl)
+    if (!acceptsResult()) return
     if (res.err !== "") {
-      try {
-        response.value.set(JSON.parse(res.err))
-      } catch {
-        response.value.set(res.err)
-      }
-      lastResponseText.value = ''
+      tab.response = formatDSL(res.err)
     } else {
-      response.value.set(res.result)
-      lastResponseText.value = JSON.stringify(res.result)
-      await write_history()
+      tab.resultText = JSON.stringify(res.result) || ''
+      tab.response = typeof res.result === 'string' ? res.result : JSON.stringify(res.result, null, 2)
+      write_history(request)
     }
+    if (activeTabId.value === tab.id) renderTabResponse(tab)
   } catch (e) {
-    message.error(e.message)
+    if (!acceptsResult()) return
+    tab.response = e.message
+    if (activeTabId.value === tab.id) {
+      renderTabResponse(tab)
+      message.error(e.message)
+    }
   } finally {
-    persistToTab(activeTabId.value)
-    send_loading.value = false
+    if (tab.pending === pending) tab.pending = null
   }
 }
 
