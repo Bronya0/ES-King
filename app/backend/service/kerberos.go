@@ -47,42 +47,35 @@ import (
 	apptypes "app/backend/types"
 )
 
-// buildESClient 按认证方式组装一个还没装到 ESService 上的客户端。
+// applyESAuth 往已经配好超时和 TLS 的客户端上装认证。
 // shareBudget 为 true 时，登录和后续 HTTP 共用 budget（测试连接）；
-// 为 false 时，登录单独占用 budget，HTTP 仍用 newESClient 的 30 秒（SetConnect）。
-func buildESClient(conn apptypes.Connect, budget time.Duration, shareBudget bool) (*resty.Client, error) {
+// 为 false 时，登录单独占用 budget，HTTP 超时保持调用方设置的值（SetConnect）。
+func applyESAuth(httpClient *resty.Client, conn apptypes.Connect, budget time.Duration, shareBudget bool) error {
 	mode, err := normalizeAuth(conn.AuthType)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	httpClient := newESClient()
-	if shareBudget {
-		httpClient.SetTimeout(budget)
-	}
-	ConfigureSSL(conn.UseSSL, conn.SkipSSLVerify, httpClient, conn.CACert)
-	switch mode {
-	case "basic":
+	if mode == "basic" {
 		if conn.Username != "" && conn.Password != "" {
 			httpClient.SetBasicAuth(conn.Username, conn.Password)
 		}
-		return httpClient, nil
-	default:
-		deadline := time.Now().Add(budget)
-		sess, err := newKrbSession(conn, time.Until(deadline))
-		if err != nil {
-			return nil, err
-		}
-		if shareBudget {
-			left := time.Until(deadline)
-			if left <= 0 {
-				sess.destroy()
-				return nil, errors.New("Kerberos 登录超时")
-			}
-			httpClient.SetTimeout(left)
-		}
-		attachKrb(httpClient, sess)
-		return httpClient, nil
+		return nil
 	}
+	deadline := time.Now().Add(budget)
+	sess, err := newKrbSession(conn, time.Until(deadline))
+	if err != nil {
+		return err
+	}
+	if shareBudget {
+		left := time.Until(deadline)
+		if left <= 0 {
+			sess.destroy()
+			return errors.New("Kerberos 登录超时")
+		}
+		httpClient.SetTimeout(left)
+	}
+	attachKrb(httpClient, sess)
+	return nil
 }
 
 func normalizeAuth(v string) (string, error) {

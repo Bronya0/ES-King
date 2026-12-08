@@ -300,7 +300,7 @@ const downloadIndexConfig = ref({
 });
 
 const downloadIndex = async () => {
-  const indexName = downloadIndexConfig.value.indexName;
+  const indexName = downloadIndexConfig.value.indexName.trim();
   const dsl = downloadIndexConfig.value.dsl;
 
   if (!indexName) {
@@ -311,7 +311,8 @@ const downloadIndex = async () => {
     message.error(t('index.codeError'));
     return;
   }
-  const file_path = `/${indexName}-${Math.floor(Date.now() / 1000)}.json`
+  const fileNameIndex = indexName.replace(/[\\\/:*?"<>|]/g, '_')
+  const file_path = `${fileNameIndex}-${Date.now()}.json`
 
   downloadIndexConfig.value.loading = true;
   try {

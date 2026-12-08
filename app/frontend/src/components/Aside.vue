@@ -20,7 +20,9 @@
   <n-menu
       :mode="'vertical'"
       :value="props.value"
-      :theme-overrides="{ itemHeight: (props.itemSize || 32) + 'px' }"
+      :collapsed-width="props.collapsedWidth"
+      :collapsed-icon-size="18"
+      :theme-overrides="{ itemHeight: (props.itemSize || 28) + 'px' }"
       @update:value="handleMenuSelect"
       :options="props.options"
       style="--wails-draggable:no-drag"
@@ -33,7 +35,7 @@
 
 import emitter from "../utils/eventBus";
 
-const props = defineProps(['options', 'value', 'itemSize']);
+const props = defineProps(['options', 'value', 'itemSize', 'collapsedWidth']);
 
 const handleMenuSelect = (key, item) => {
   emitter.emit('menu_select', key)
@@ -42,8 +44,7 @@ const handleMenuSelect = (key, item) => {
 </script>
 
 <style>
-/* 收起态菜单：naive 默认行距 6px，缩到 32px 方块后图标显得挤，这里放到 12px；
-   首项保持 6px，免得顶栏下面空档过大 */
+/* 收起态菜单保留 12px 行距，首项保持 6px，避免顶栏下方空档过大。 */
 .n-menu--collapsed .n-menu-item {
   margin-top: 12px;
 }

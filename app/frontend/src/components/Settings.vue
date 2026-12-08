@@ -85,14 +85,13 @@ import emitter from "../utils/eventBus";
 const { t, locale } = useI18n()
 
 const message = useMessage()
-let theme = lightTheme.name
+const theme = ref(lightTheme.name)
 const sys_info = ref("")
 
 const config = ref({
   width: 1248,
   height: 768,
   language: 'zh-CN',
-  theme: theme,
 })
 
 const languageOptions = [
@@ -113,8 +112,9 @@ const getSysInfo = async () => {
 onMounted(async () => {
   const loadedConfig = await GetConfig()
   if (loadedConfig) {
-    config.value = loadedConfig
-    theme = loadedConfig.theme
+    const {width, height, language, theme: savedTheme} = loadedConfig
+    config.value = {width, height, language}
+    theme.value = savedTheme
     if (['zh-CN', 'en', 'ja'].includes(loadedConfig.language)) {
       locale.value = loadedConfig.language
     }
@@ -123,21 +123,27 @@ onMounted(async () => {
 })
 
 const saveConfig = async () => {
-  config.value.theme = theme
-  const err = await SaveConfig(config.value)
-  if (err !== "") {
-    message.error(t('common.saveFailed', { msg: err }))
+  const {width, height, language} = config.value
+  if (!width || !height || !language) {
+    message.warning(t('common.fillRequired'))
     return
   }
-
-  WindowSetSize(config.value.width, config.value.height)
-
-  emitter.emit('update_theme', theme)
-  message.success(t('common.saveSuccess'))
-  config.value = await GetConfig()
+  const preferences = {width, height, language, theme: theme.value}
+  try {
+    const err = await SaveConfig({preferences})
+    if (err !== "") {
+      message.error(t('common.saveFailed', { msg: err }))
+      return
+    }
+    WindowSetSize(width, height)
+    emitter.emit('update_theme', preferences.theme)
+    message.success(t('common.saveSuccess'))
+  } catch (e) {
+    message.error(t('common.saveFailed', { msg: e.message }))
+  }
 }
 
-const changeTheme = () => {
-  emitter.emit('update_theme', theme)
+const changeTheme = (value) => {
+  emitter.emit('update_theme', value)
 }
 </script>

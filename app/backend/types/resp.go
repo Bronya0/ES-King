@@ -29,6 +29,31 @@ type Config struct {
 	Theme    string    `json:"theme"`
 	Connects []Connect `json:"connects"`
 }
+
+// ConfigUpdate must contain exactly one section. A non-nil empty Connects
+// slice explicitly clears the connection list; nil leaves it untouched.
+type ConfigUpdate struct {
+	Preferences *Preferences `json:"preferences,omitempty"`
+	Connects    []Connect    `json:"connects"`
+}
+
+type Preferences struct {
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	Language string `json:"language"`
+	Theme    string `json:"theme"`
+}
+
+type ConnectResp struct {
+	ConnectionID string `json:"connectionId"`
+	Err          string `json:"err"`
+}
+
+type SnapshotRepositoryTarget struct {
+	ConnectionID string `json:"connectionId"`
+	Repository   string `json:"repository"`
+}
+
 type History struct {
 	Time   int    `json:"timestamp"`
 	Method string `json:"method"`

@@ -21,6 +21,7 @@
     "about": "について"
   },
   "common": {
+    "clusterChanged": "クラスタが切り替わりました。操作対象を選び直してください。",
     "total": "合計 {count}",
     "refresh": "更新",
     "cancel": "キャンセル",
@@ -57,6 +58,9 @@
     "checkFailed": "GitHubに接続できません。アップデートチェックに失敗しました"
   },
   "conn": {
+    "quickSearch": "名前、アドレス、ユーザー名などで検索",
+    "searchCount": "{total} 件中 {shown} 件の接続を表示",
+    "noSearchResults": "一致する接続がありません",
     "title": "クラスタ",
     "addCluster": "クラスタ追加",
     "testConnection": "接続テスト",

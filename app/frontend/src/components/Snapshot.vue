@@ -247,8 +247,9 @@
 
 <script setup>
 import { useI18n } from 'vue-i18n'
-import {computed, h, onMounted, ref} from "vue";
+import {computed, h, onMounted, onUnmounted, ref} from "vue";
 import emitter from "../utils/eventBus";
+import {activeConnectionId} from "../utils/connection";
 import {NButton, NTag, useDialog, useMessage} from 'naive-ui'
 import {renderIcon} from "../utils/common";
 import {RefreshOutlined, AddFilled} from "@vicons/material";
@@ -289,16 +290,25 @@ const repoSelectOptions = computed(() => {
   return repoData.value.map(r => ({label: r.name, value: r.name}))
 })
 
-const getRepos = async () => {
-  repoLoading.value = true
-  const res = await GetSnapshotRepositories()
-  if (res.err !== "") {
-    message.error(res.err)
-  } else {
-    repoData.value = res.results || []
+const loadClusterData = async (loading, load, apply) => {
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  loading.value = true
+  try {
+    const res = await load()
+    if (connectionId !== activeConnectionId.value) return
+    if (res.err !== "") message.error(res.err)
+    else apply(res)
+  } catch (e) {
+    if (connectionId === activeConnectionId.value) message.error(e.message)
+  } finally {
+    if (connectionId === activeConnectionId.value) loading.value = false
   }
-  repoLoading.value = false
 }
+
+const getRepos = () => loadClusterData(repoLoading, GetSnapshotRepositories, res => {
+  repoData.value = res.results || []
+})
 
 const handleCreateRepo = async () => {
   const res = await CreateSnapshotRepository(repoForm.value.name, repoForm.value.type, repoForm.value.settings)
@@ -376,18 +386,9 @@ const snapDetail = ref({
   content: '',
 })
 
-const getSnapshots = async () => {
-  snapLoading.value = true
-  const res = await GetSnapshots()
-  if (res.err !== "") {
-    message.error(res.err)
-  } else {
-    snapData.value = (res.results || []).sort((a, b) => {
-      return (b.start_time || '').localeCompare(a.start_time || '')
-    })
-  }
-  snapLoading.value = false
-}
+const getSnapshots = () => loadClusterData(snapLoading, GetSnapshots, res => {
+  snapData.value = (res.results || []).sort((a, b) => (b.start_time || '').localeCompare(a.start_time || ''))
+})
 
 const handleCreateSnapshot = async () => {
   const res = await CreateSnapshot(
@@ -462,10 +463,14 @@ const snapColumns = computed(() => [
       h(NButton, {
         size: 'small', quaternary: true, type: 'warning',
         onClick: async () => {
+          const connectionId = activeConnectionId.value
           restoreForm.value.repository = row.repository
           await onRestoreRepoChange(row.repository)
-          restoreForm.value.snapshot = row.snapshot
-          activeTab.value = 'restore'
+          if (connectionId !== activeConnectionId.value || restoreForm.value.repository !== row.repository) return
+          if (restoreSnapOptions.value.some(option => option.value === row.snapshot)) {
+            restoreForm.value.snapshot = row.snapshot
+            activeTab.value = 'restore'
+          }
         }
       }, {default: () => t('common.execute')}),
       h(NButton, {
@@ -477,7 +482,7 @@ const snapColumns = computed(() => [
 ])
 
 // ==================== 快照恢复 ====================
-const restoreForm = ref({
+const emptyRestoreForm = () => ({
   repository: null,
   snapshot: null,
   indices: '',
@@ -486,77 +491,81 @@ const restoreForm = ref({
   includeGlobalState: false,
 })
 
+const restoreForm = ref(emptyRestoreForm())
 const restoreSnapOptions = ref([])
 const restoreStatusLoading = ref(false)
 const restoreStatusData = ref([])
 
 const onRestoreRepoChange = async (repo) => {
+  const connectionId = activeConnectionId.value
   restoreSnapOptions.value = []
   restoreForm.value.snapshot = null
+  if (!connectionId || !repo) return
   if (snapData.value.length === 0) {
     await getSnapshots()
   }
+  if (connectionId !== activeConnectionId.value || restoreForm.value.repository !== repo) return
   const filtered = snapData.value.filter(s => s.repository === repo && s.state === 'SUCCESS')
   restoreSnapOptions.value = filtered.map(s => ({label: s.snapshot, value: s.snapshot}))
 }
 
 const handleRestore = () => {
-  if (!restoreForm.value.repository || !restoreForm.value.snapshot) {
+  const connectionId = activeConnectionId.value
+  const form = {...restoreForm.value}
+  if (!connectionId || !repoSelectOptions.value.some(option => option.value === form.repository)
+      || !restoreSnapOptions.value.some(option => option.value === form.snapshot)) {
     message.warning(t('snapshot.selectRepoAndSnap'))
     return
   }
   dialog.warning({
     title: t('common.warning'),
-    content: t('snapshot.confirmRestore', { repo: restoreForm.value.repository, snap: restoreForm.value.snapshot }),
+    content: t('snapshot.confirmRestore', { repo: form.repository, snap: form.snapshot }),
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
-      const res = await RestoreSnapshot(
-          restoreForm.value.repository,
-          restoreForm.value.snapshot,
-          restoreForm.value.indices,
-          restoreForm.value.renamePattern,
-          restoreForm.value.renameReplacement,
-          restoreForm.value.includeGlobalState
-      )
-      if (res.err !== "") {
-        message.error(res.err)
-      } else {
-        message.success(t('snapshot.restoreSubmitted'))
-        await getRestoreStatus()
+      if (connectionId !== activeConnectionId.value) {
+        message.warning(t('common.clusterChanged'))
+        return
+      }
+      try {
+        const res = await RestoreSnapshot(
+            {connectionId, repository: form.repository},
+            form.snapshot, form.indices, form.renamePattern, form.renameReplacement, form.includeGlobalState,
+        )
+        if (connectionId !== activeConnectionId.value) return
+        if (res.err !== "") {
+          message.error(res.err)
+        } else {
+          message.success(t('snapshot.restoreSubmitted'))
+          await getRestoreStatus()
+        }
+      } catch (e) {
+        if (connectionId === activeConnectionId.value) message.error(e.message)
       }
     }
   })
 }
 
-const getRestoreStatus = async () => {
-  restoreStatusLoading.value = true
-  const res = await GetSnapshotRestoreStatus()
-  if (res.err !== "") {
-    message.error(res.err)
-    restoreStatusData.value = []
-  } else {
-    const data = res.result || {}
-    const list = []
-    for (const [indexName, info] of Object.entries(data)) {
-      const shards = info.shards || []
-      for (const shard of shards) {
-        list.push({
-          index: indexName,
-          shard: shard.id,
-          type: shard.type,
-          stage: shard.stage,
-          source_node: shard.source?.name || '-',
-          target_node: shard.target?.name || '-',
-          bytes_recovered: shard.index?.size?.recovered_in_bytes || 0,
-          bytes_total: shard.index?.size?.total_in_bytes || 0,
-        })
-      }
+const getRestoreStatus = () => loadClusterData(restoreStatusLoading, GetSnapshotRestoreStatus, res => {
+  const data = res.result || {}
+  const list = []
+  for (const [indexName, info] of Object.entries(data)) {
+    const shards = info.shards || []
+    for (const shard of shards) {
+      list.push({
+        index: indexName,
+        shard: shard.id,
+        type: shard.type,
+        stage: shard.stage,
+        source_node: shard.source?.name || '-',
+        target_node: shard.target?.name || '-',
+        bytes_recovered: shard.index?.size?.recovered_in_bytes || 0,
+        bytes_total: shard.index?.size?.total_in_bytes || 0,
+      })
     }
-    restoreStatusData.value = list
   }
-  restoreStatusLoading.value = false
-}
+  restoreStatusData.value = list
+})
 
 const restoreColumns = computed(() => [
   {title: t('snapshot.colIndex'), key: 'index', width: 160},
@@ -597,16 +606,9 @@ const slmForm = ref({
   maxCount: 50,
 })
 
-const getSLMPolicies = async () => {
-  slmLoading.value = true
-  const res = await GetSLMPolicies()
-  if (res.err !== "") {
-    message.error(res.err)
-  } else {
-    slmData.value = res.results || []
-  }
-  slmLoading.value = false
-}
+const getSLMPolicies = () => loadClusterData(slmLoading, GetSLMPolicies, res => {
+  slmData.value = res.results || []
+})
 
 const handleCreateSLM = async () => {
   const f = slmForm.value
@@ -727,21 +729,9 @@ const ilmDetail = ref({
   content: '',
 })
 
-const getILMPolicies = async () => {
-  ilmLoading.value = true
-  try {
-    const res = await GetILMPolicies()
-    if (res.err !== "") {
-      message.error(res.err)
-    } else {
-      ilmData.value = (res.results || []).sort((a, b) => (a.name || '').localeCompare(b.name || ''))
-    }
-  } catch (e) {
-    message.error(e.message)
-  } finally {
-    ilmLoading.value = false
-  }
-}
+const getILMPolicies = () => loadClusterData(ilmLoading, GetILMPolicies, res => {
+  ilmData.value = (res.results || []).sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+})
 
 const openCreateILM = () => {
   ilmForm.value = {show: true, policyId: '', policy: '', saving: false}
@@ -833,25 +823,35 @@ const ilmColumns = computed(() => [
 ])
 
 // ==================== 生命周期 ====================
-const selectNode = async () => {
+const selectNode = () => {
   repoData.value = []
   snapData.value = []
   slmData.value = []
   ilmData.value = []
-  await loadAllData()
+  restoreForm.value = emptyRestoreForm()
+  restoreSnapOptions.value = []
+  restoreStatusData.value = []
+  for (const loading of [repoLoading, snapLoading, slmLoading, ilmLoading, restoreStatusLoading]) {
+    loading.value = false
+  }
+  loadAllData()
 }
 
 const loadAllData = async () => {
-  await getRepos()
-  await getSnapshots()
-  await getSLMPolicies()
-  await getILMPolicies()
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  for (const load of [getRepos, getSnapshots, getSLMPolicies, getILMPolicies]) {
+    if (connectionId !== activeConnectionId.value) return
+    await load()
+  }
 }
 
 onMounted(() => {
   emitter.on('selectNode', selectNode)
   loadAllData()
 })
+
+onUnmounted(() => emitter.off('selectNode', selectNode))
 </script>
 
 <style scoped>
