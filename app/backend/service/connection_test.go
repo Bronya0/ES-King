@@ -21,20 +21,20 @@ func TestConnectionErrorsAndTLS(t *testing.T) {
 	}))
 	defer plain.Close()
 	es := NewESService()
-	if err := es.TestClient(plain.URL, "", "", "", false, false); !strings.Contains(err, "HTTP 401") {
+	if err := es.TestClient(plain.URL, "", "", "", false, false, "", "", "", ""); !strings.Contains(err, "HTTP 401") {
 		t.Fatalf("empty 401 reported as %q", err)
 	}
-	if err := es.TestClient(plain.URL, "", "", "", true, false); err == "" {
+	if err := es.TestClient(plain.URL, "", "", "", true, false, "", "", "", ""); err == "" {
 		t.Fatal("test accepted SSL with an HTTP address")
 	}
-	if res := es.SetConnect("", plain.URL, "", "", "", true, false); res.Err == "" || es.active.Load() != nil {
+	if res := es.SetConnect("", plain.URL, "", "", "", true, false, "", "", "", ""); res.Err == "" || es.active.Load() != nil {
 		t.Fatal("switch accepted SSL with an HTTP address")
 	}
 	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, plain.URL+HealthApi, http.StatusFound)
 	}))
 	defer tls.Close()
-	if err := es.TestClient(tls.URL, "", "", "", true, true); err == "" {
+	if err := es.TestClient(tls.URL, "", "", "", true, true, "", "", "", ""); err == "" {
 		t.Fatal("test allowed HTTPS to downgrade to HTTP")
 	}
 	if calls.Load() != 1 {
@@ -57,7 +57,7 @@ func TestExportPinsConnectionAndRestoreRejectsOldTarget(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/test-index/_search" && r.Method == http.MethodPost:
-			if res := es.SetConnect("", destination.URL, "destination", "other", "", false, false); res.Err != "" {
+			if res := es.SetConnect("", destination.URL, "destination", "other", "", false, false, "", "", "", ""); res.Err != "" {
 				t.Error(res.Err)
 			}
 			fmt.Fprint(w, `{"_scroll_id":"abc","hits":{"total":1,"hits":[{"_source":{"id":9007199254740993}}]}}`)
@@ -72,7 +72,7 @@ func TestExportPinsConnectionAndRestoreRejectsOldTarget(t *testing.T) {
 		}
 	}))
 	defer source.Close()
-	current := es.SetConnect("", source.URL, "source", "secret", "", false, false)
+	current := es.SetConnect("", source.URL, "source", "secret", "", false, false, "", "", "", "")
 	if current.Err != "" {
 		t.Fatal(current.Err)
 	}
@@ -105,7 +105,7 @@ func TestBulkImportPreservesLargeInteger(t *testing.T) {
 	}))
 	defer server.Close()
 	es := NewESService()
-	if res := es.SetConnect("", server.URL, "", "", "", false, false); res.Err != "" {
+	if res := es.SetConnect("", server.URL, "", "", "", false, false, "", "", "", ""); res.Err != "" {
 		t.Fatal(res.Err)
 	}
 	if result := es.BulkImport("test", "[\n  {\"id\":9007199254740993}\n]"); result.Err != "" {

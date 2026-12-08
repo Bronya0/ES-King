@@ -50,7 +50,7 @@ func NewESService() *ESService {
 	return &ESService{}
 }
 
-func buildESConnection(rawHost, username, password, caCert string, useSSL, skipSSLVerify bool, timeout time.Duration) (*esConnection, error) {
+func buildESConnection(rawHost, username, password, caCert string, useSSL, skipSSLVerify bool, timeout time.Duration, authType, principal, keytabPath, krb5Config string, shareBudget bool) (*esConnection, error) {
 	u, err := url.Parse(strings.TrimSpace(rawHost))
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("连接地址必须是 http:// 或 https:// 开头的有效地址")
@@ -63,9 +63,6 @@ func buildESConnection(rawHost, username, password, caCert string, useSSL, skipS
 	}
 
 	client := resty.New().SetTimeout(timeout).SetRetryCount(0).SetHeader("Content-Type", "application/json")
-	if username != "" && password != "" {
-		client.SetBasicAuth(username, password)
-	}
 	if useSSL {
 		if skipSSLVerify {
 			client.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
@@ -86,27 +83,52 @@ func buildESConnection(rawHost, username, password, caCert string, useSSL, skipS
 			return nil
 		}
 	}
-	return &esConnection{host: strings.TrimRight(u.String(), "/"), client: client}, nil
+	host := strings.TrimRight(u.String(), "/")
+	if err := applyESAuth(client, types.Connect{
+		Host:          host,
+		Username:      username,
+		Password:      password,
+		UseSSL:        useSSL,
+		SkipSSLVerify: skipSSLVerify,
+		CACert:        caCert,
+		AuthType:      authType,
+		Principal:     principal,
+		KeytabPath:    keytabPath,
+		Krb5Config:    krb5Config,
+	}, timeout, shareBudget); err != nil {
+		closeESClient(client)
+		client.GetClient().CloseIdleConnections()
+		return nil, err
+	}
+	return &esConnection{host: host, client: client}, nil
 }
 
-func (es *ESService) SetConnect(_ string, host, username, password, caCert string, useSSL, skipSSLVerify bool) types.ConnectResp {
-	conn, err := buildESConnection(host, username, password, caCert, useSSL, skipSSLVerify, 30*time.Second)
+func releaseESConnection(conn *esConnection) {
+	if conn == nil || conn.client == nil {
+		return
+	}
+	closeESClient(conn.client)
+	conn.client.GetClient().CloseIdleConnections()
+}
+
+func (es *ESService) SetConnect(_ string, host, username, password, caCert string, useSSL, skipSSLVerify bool, authType, principal, keytabPath, krb5Config string) types.ConnectResp {
+	conn, err := buildESConnection(host, username, password, caCert, useSSL, skipSSLVerify, 30*time.Second, authType, principal, keytabPath, krb5Config, false)
 	if err != nil {
 		return types.ConnectResp{Err: err.Error()}
 	}
 	conn.id = strconv.FormatUint(es.sequence.Add(1), 10)
 	if previous := es.active.Swap(conn); previous != nil {
-		previous.client.GetClient().CloseIdleConnections()
+		releaseESConnection(previous)
 	}
 	return types.ConnectResp{ConnectionID: conn.id}
 }
 
-func (es *ESService) TestClient(host, username, password, caCert string, useSSL, skipSSLVerify bool) string {
-	conn, err := buildESConnection(host, username, password, caCert, useSSL, skipSSLVerify, 10*time.Second)
+func (es *ESService) TestClient(host, username, password, caCert string, useSSL, skipSSLVerify bool, authType, principal, keytabPath, krb5Config string) string {
+	conn, err := buildESConnection(host, username, password, caCert, useSSL, skipSSLVerify, 10*time.Second, authType, principal, keytabPath, krb5Config, true)
 	if err != nil {
 		return err.Error()
 	}
-	defer conn.client.GetClient().CloseIdleConnections()
+	defer releaseESConnection(conn)
 	resp, err := conn.client.R().Get(conn.host + HealthApi)
 	if err != nil {
 		return err.Error()

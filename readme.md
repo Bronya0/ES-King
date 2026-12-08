@@ -76,6 +76,7 @@
   - 连接卡片交互反馈（悬浮动效、当前已连接状态徽章）
   - 连接配置导入与导出（支持安全导出/无密码导出，导入自动同名更新合并）
   - 连接隔离：切换集群时重建客户端，彻底避免 BasicAuth / TLS / 自定义 CA 证书残留
+  - Kerberos：认证方式选 Kerberos 后，用 `名字@REALM` 和本机 keytab 路径做 HTTP SPNEGO。地址必须是 `协议://域名:端口`，不能写 IP。`krb5.conf` 可选，留空则用环境变量 `KRB5_CONFIG`，再否则用 `/etc/krb5.conf`。不包含密码的导出会同时去掉密码和 keytab 路径
 - **多语言国际化 (i18n)**：
   - 完整支持简体中文 (zh-CN)、English (en)、日本語 (ja)
 

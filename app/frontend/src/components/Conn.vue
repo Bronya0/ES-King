@@ -67,7 +67,10 @@
                   </n-popconfirm>
                 </n-space>
               </template>
-              <n-ellipsis>{{ node.host }}</n-ellipsis>
+              <n-flex align="center" :size="8">
+                <n-ellipsis>{{ node.host }}</n-ellipsis>
+                <n-tag size="small" :bordered="false">{{ authTag(node) }}</n-tag>
+              </n-flex>
             </n-card>
           </n-gi>
         </n-grid>
@@ -79,10 +82,7 @@
         <n-form
             ref="formRef"
             :model="currentNode"
-            :rules="{
-              name: {required: true, message: t('conn.inputNickname'), trigger: 'blur'},
-              host: {required: true, message: t('conn.inputHost'), trigger: 'blur'},
-            }"
+            :rules="formRules"
             label-placement="top"
             style="text-align: left;"
         >
@@ -92,16 +92,38 @@
           <n-form-item :label="t('conn.host')" path="host">
             <n-input v-model:value="currentNode.host" :placeholder="t('conn.inputHost')"/>
           </n-form-item>
-          <n-form-item :label="t('conn.username')" path="username">
-            <n-input v-model:value="currentNode.username" :placeholder="t('conn.inputUsername')"/>
+          <n-form-item :label="t('conn.authType')" path="authType">
+            <n-select v-model:value="currentNode.authType" :options="authOptions"/>
           </n-form-item>
-          <n-form-item :label="t('conn.password')" path="password">
-            <n-input
-                v-model:value="currentNode.password"
-                type="password"
-                :placeholder="t('conn.inputPassword')"
-            />
-          </n-form-item>
+          <template v-if="currentNode.authType !== 'kerberos'">
+            <n-form-item :label="t('conn.username')" path="username">
+              <n-input v-model:value="currentNode.username" :placeholder="t('conn.inputUsername')"/>
+            </n-form-item>
+            <n-form-item :label="t('conn.password')" path="password">
+              <n-input
+                  v-model:value="currentNode.password"
+                  type="password"
+                  :placeholder="t('conn.inputPassword')"
+              />
+            </n-form-item>
+          </template>
+          <template v-else>
+            <n-form-item :label="t('conn.principal')" path="principal">
+              <n-input v-model:value="currentNode.principal" :placeholder="t('conn.inputPrincipal')"/>
+            </n-form-item>
+            <n-form-item :label="t('conn.keytab')" path="keytabPath">
+              <n-input-group>
+                <n-input v-model:value="currentNode.keytabPath" :placeholder="t('conn.inputKeytab')"/>
+                <n-button @click="pickFile('keytabPath')">{{ t('conn.browse') }}</n-button>
+              </n-input-group>
+            </n-form-item>
+            <n-form-item :label="t('conn.krb5Config')" path="krb5Config">
+              <n-input-group>
+                <n-input v-model:value="currentNode.krb5Config" :placeholder="t('conn.inputKrb5')"/>
+                <n-button @click="pickFile('krb5Config')">{{ t('conn.browse') }}</n-button>
+              </n-input-group>
+            </n-form-item>
+          </template>
 
           <n-form-item :label="t('conn.useSSL')" path="useSSL">
             <n-switch :round="false" v-model:value="currentNode.useSSL"/>
@@ -137,7 +159,7 @@ import {AddFilled, FileDownloadOutlined, FileUploadOutlined, SearchOutlined} fro
 import emitter from "../utils/eventBus";
 import {activeConnectionId} from "../utils/connection";
 import {SetConnect, TestClient} from "../../wailsjs/go/service/ESService";
-import {GetConfig, SaveConfig} from "../../wailsjs/go/config/AppConfig";
+import {GetConfig, OpenFileDialog, SaveConfig} from "../../wailsjs/go/config/AppConfig";
 
 const { t } = useI18n()
 
@@ -172,8 +194,74 @@ const defaultNode = () => ({
   password: '',
   useSSL: false,
   skipSSLVerify: false,
-  caCert: ''
+  caCert: '',
+  authType: 'basic',
+  principal: '',
+  keytabPath: '',
+  krb5Config: ''
 })
+
+function connectionArgs(node) {
+  return [
+    node.host,
+    node.username || '',
+    node.password || '',
+    node.caCert || '',
+    !!node.useSSL,
+    !!node.skipSSLVerify,
+    node.authType || '',
+    node.principal || '',
+    node.keytabPath || '',
+    node.krb5Config || '',
+  ]
+}
+
+const authOptions = computed(() => [
+  {label: t('conn.authBasic'), value: 'basic'},
+  {label: t('conn.authKerberos'), value: 'kerberos'},
+])
+
+const formRules = computed(() => {
+  const rules = {
+    name: {required: true, message: t('conn.inputNickname'), trigger: 'blur'},
+    host: {required: true, message: t('conn.inputHost'), trigger: 'blur'},
+  }
+  if (currentNode.value.authType === 'kerberos') {
+    rules.principal = {
+      required: true,
+      trigger: 'blur',
+      validator(_rule, value) {
+        const p = String(value || '').trim()
+        const parts = p.split('@')
+        if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(p)) {
+          return new Error(t('conn.principalInvalid'))
+        }
+        return true
+      }
+    }
+    rules.keytabPath = {required: true, message: t('conn.inputKeytab'), trigger: 'blur'}
+  }
+  return rules
+})
+
+function authTag(node) {
+  if (node.authType === 'kerberos') {
+    return t('conn.authKerberos')
+  }
+  if (!node.authType || node.authType === 'basic') {
+    return t('conn.authBasic')
+  }
+  return node.authType
+}
+
+async function pickFile(field) {
+  const selected = await OpenFileDialog({
+    Title: field === 'keytabPath' ? t('conn.pickKeytab') : t('conn.pickKrb5'),
+  })
+  if (selected) {
+    currentNode.value[field] = selected
+  }
+}
 
 const currentNode = ref(defaultNode())
 const isEditing = ref(false)
@@ -203,7 +291,14 @@ const refreshNodeList = async () => {
 }
 
 function editNode(node) {
-  currentNode.value = {...node}
+  currentNode.value = {
+    ...defaultNode(),
+    ...node,
+    authType: node.authType || 'basic',
+    principal: node.principal || '',
+    keytabPath: node.keytabPath || '',
+    krb5Config: node.krb5Config || '',
+  }
   isEditing.value = true
   showEditDrawer.value = true
 }
@@ -286,12 +381,20 @@ const doExport = (includePassword) => {
       useSSL: !!node.useSSL,
       skipSSLVerify: !!node.skipSSLVerify,
       caCert: node.caCert || '',
+      authType: node.authType || 'basic',
+      krb5Config: node.krb5Config || '',
     }
     if (node.username) {
       item.username = node.username
     }
     if (includePassword && node.password) {
       item.password = node.password
+    }
+    if (node.principal) {
+      item.principal = node.principal
+    }
+    if (includePassword && node.keytabPath) {
+      item.keytabPath = node.keytabPath
     }
     return item
   })
@@ -353,6 +456,10 @@ const onImportFileChange = async (e) => {
     useSSL: !!node.useSSL,
     skipSSLVerify: !!node.skipSSLVerify,
     caCert: typeof node.caCert === 'string' ? node.caCert : '',
+    authType: typeof node.authType === 'string' ? node.authType : '',
+    principal: typeof node.principal === 'string' ? node.principal : '',
+    keytabPath: typeof node.keytabPath === 'string' ? node.keytabPath : '',
+    krb5Config: typeof node.krb5Config === 'string' ? node.krb5Config : '',
   })
 
   // 同名连接直接更新覆盖；空字段保留原值（如"不包含密码"导出的文件不会清掉已保存的密码）
@@ -380,8 +487,23 @@ const onImportFileChange = async (e) => {
       if ('skipSSLVerify' in raw) {
         exist.skipSSLVerify = node.skipSSLVerify
       }
+      if ('authType' in raw) {
+        exist.authType = typeof raw.authType === 'string' ? raw.authType : ''
+      }
+      if (node.principal) {
+        exist.principal = node.principal
+      }
+      if (node.keytabPath) {
+        exist.keytabPath = node.keytabPath
+      }
+      if ('krb5Config' in raw) {
+        exist.krb5Config = typeof raw.krb5Config === 'string' ? raw.krb5Config : ''
+      }
       updated += 1
     } else {
+      if (!('authType' in raw) || node.authType === '') {
+        node.authType = 'basic'
+      }
       byName.set(node.name, node)
       toAdd.push(node)
     }
@@ -405,8 +527,7 @@ const test_connect = async () => {
 
       test_connect_loading.value = true
       try {
-        const node = currentNode.value
-        const res = await TestClient(node.host, node.username, node.password, node.caCert, node.useSSL, node.skipSSLVerify)
+        const res = await TestClient(...connectionArgs(currentNode.value))
         if (res !== "") {
           message.error(t('conn.connectFailed', { msg: res }))
         } else {
@@ -425,7 +546,7 @@ const test_connect = async () => {
 const selectNode = async (node) => {
   if (spin_loading.value) return
   spin_loading.value = true
-  const args = [node.host, node.username, node.password, node.caCert, node.useSSL, node.skipSSLVerify]
+  const args = connectionArgs(node)
   try {
     const err = await TestClient(...args)
     if (err !== "") {
