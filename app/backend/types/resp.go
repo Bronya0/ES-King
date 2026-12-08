@@ -52,5 +52,10 @@ type Connect struct {
 	UseSSL        bool   `json:"useSSL"`
 	SkipSSLVerify bool   `json:"skipSSLVerify"`
 	CACert        string `json:"caCert"`
+	// 空字符串与 basic 相同。只认小写的 basic、kerberos。
+	AuthType   string `json:"authType" yaml:"authType"`
+	Principal  string `json:"principal" yaml:"principal"`
+	KeytabPath string `json:"keytabPath" yaml:"keytabPath"`
+	Krb5Config string `json:"krb5Config" yaml:"krb5Config"`
 }
 type H map[string]any

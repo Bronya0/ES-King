@@ -69,6 +69,7 @@ Give a star ⭐ to support the author's hard work in open source! Thank you! ❤
   - Card interaction feedback with hover animations and currently connected badge.
   - Connection profile import and export (with optional password inclusion and same-name merge updates).
   - Client isolation: Rebuilds HTTP client on connection switch to eliminate BasicAuth, TLS, or CA residue.
+  - Kerberos: choose Kerberos and supply `name@REALM` plus a local keytab path. The address must be `protocol://hostname:port` (not an IP). `krb5.conf` is optional; an empty path uses `KRB5_CONFIG`, then `/etc/krb5.conf`. An export without passwords also drops the keytab path.
 - **Full Internationalization (i18n)**:
   - Powered by vue-i18n with complete translations for Simplified Chinese (`zh-CN`), English (`en`), and Japanese (`ja`).
 

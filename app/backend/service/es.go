@@ -88,42 +88,28 @@ func newESClient() *resty.Client {
 	return client
 }
 
-func (es *ESService) SetConnect(key, host, username, password, CACert string, UseSSL, SkipSSLVerify bool) {
-	es.mu.Lock()         // 加写锁
-	defer es.mu.Unlock() // 方法结束时解锁
-
-	es.ConnectObj = &types.Connect{
-		Name:          key,
-		Host:          host,
-		Username:      username,
-		Password:      password,
-		UseSSL:        UseSSL,
-		SkipSSLVerify: SkipSSLVerify,
-		CACert:        CACert,
+func (es *ESService) SetConnect(conn types.Connect) string {
+	// 登录放在锁外面。失败时不替换当前客户端。
+	client, err := buildESClient(conn, 30*time.Second, false)
+	if err != nil {
+		return err.Error()
 	}
-	// 每次切换连接都重建 client，避免上一个集群的 BasicAuth、
-	// InsecureSkipVerify、CA 证书等配置残留到新连接
-	client := newESClient()
-	if username != "" && password != "" {
-		client.SetBasicAuth(username, password)
-	}
-	ConfigureSSL(UseSSL, SkipSSLVerify, client, CACert)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	saved := conn
+	es.ConnectObj = &saved
 	es.Client = client
-
 	fmt.Println("设置当前连接：", es.ConnectObj.Host)
+	return ""
 }
 
-func (es *ESService) TestClient(host, username, password, CACert string, UseSSL, SkipSSLVerify bool) string {
-	client := newESClient()
-	// 测试连接单独设置较短超时，避免连不上的主机长时间阻塞界面
-	client.SetTimeout(10 * time.Second)
-	if username != "" && password != "" {
-		client.SetBasicAuth(username, password)
+func (es *ESService) TestClient(conn types.Connect) string {
+	// 临时客户端，不写入 ESService。登录和健康检查共用 10 秒。
+	client, err := buildESClient(conn, 10*time.Second, true)
+	if err != nil {
+		return err.Error()
 	}
-	// Configure SSL
-	ConfigureSSL(UseSSL, SkipSSLVerify, client, CACert)
-
-	resp, err := client.R().Get(host + HealthApi)
+	resp, err := client.R().Get(conn.Host + HealthApi)
 	if err != nil {
 		return err.Error()
 	}
