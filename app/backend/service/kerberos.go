@@ -49,7 +49,7 @@ import (
 
 // applyESAuth 往已经配好超时和 TLS 的客户端上装认证。
 // shareBudget 为 true 时，登录和后续 HTTP 共用 budget（测试连接）；
-// 为 false 时，登录单独占用 budget，HTTP 超时保持调用方设置的值（SetConnect）。
+// 为 false 时，登录单独占用 budget，HTTP 超时保持调用方设置的值。
 func applyESAuth(httpClient *resty.Client, conn apptypes.Connect, budget time.Duration, shareBudget bool) error {
 	mode, err := normalizeAuth(conn.AuthType)
 	if err != nil {
@@ -411,6 +411,12 @@ func attachKrb(c *resty.Client, sess *krbSession) {
 type krbTransport struct {
 	base http.RoundTripper
 	sess *krbSession
+}
+
+func (t *krbTransport) CloseIdleConnections() {
+	if transport, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
 }
 
 func (t *krbTransport) allow(req *http.Request) error {

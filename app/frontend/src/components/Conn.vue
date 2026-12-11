@@ -130,11 +130,11 @@
           </n-form-item>
 
           <n-form-item :label="t('conn.skipSSLVerify')" path="skipSSLVerify">
-            <n-switch :round="false" v-model:value="currentNode.skipSSLVerify"/>
+            <n-switch :round="false" v-model:value="currentNode.skipSSLVerify" :disabled="!currentNode.useSSL"/>
           </n-form-item>
 
           <n-form-item :label="t('conn.caCert')" path="caCert">
-            <n-input v-model:value="currentNode.caCert" type="textarea" :placeholder="t('conn.inputCaCert')"/>
+            <n-input v-model:value="currentNode.caCert" type="textarea" :disabled="!currentNode.useSSL" :placeholder="t('conn.inputCaCert')"/>
           </n-form-item>
 
         </n-form>
@@ -152,13 +152,13 @@
 
 <script setup>
 import { useI18n } from 'vue-i18n'
-import {computed, onMounted, ref} from 'vue'
+import {computed, onMounted, ref, shallowRef} from 'vue'
 import {useDialog, useMessage} from 'naive-ui'
 import {download_file, renderIcon} from "../utils/common";
 import {AddFilled, FileDownloadOutlined, FileUploadOutlined, SearchOutlined} from "@vicons/material";
 import emitter from "../utils/eventBus";
-import {activeConnectionId} from "../utils/connection";
-import {SetConnect, TestClient} from "../../wailsjs/go/service/ESService";
+import {activeConnection} from "../utils/connection";
+import {Disconnect, SetConnect, TestClient} from "../../wailsjs/go/service/ESService";
 import {GetConfig, OpenFileDialog, SaveConfig} from "../../wailsjs/go/config/AppConfig";
 
 const { t } = useI18n()
@@ -183,7 +183,13 @@ const filteredNodes = computed(() => searchTerms.value.length
   ? searchableNodes.value.filter(({text}) => searchTerms.value.every(term => text.includes(term))).map(({node}) => node)
   : esNodes.value)
 
-const selectedNodeId = ref(null)
+const connectedProfile = shallowRef(null)
+const selectedNodeId = computed(() => {
+  const profile = connectedProfile.value
+  if (!activeConnection.value || !profile) return null
+  const saved = esNodes.value.find(node => node.id === profile.id)
+  return matchesConnection(saved, profile) ? profile.id : null
+})
 
 const showEditDrawer = ref(false)
 
@@ -209,11 +215,17 @@ function connectionArgs(node) {
     node.caCert || '',
     !!node.useSSL,
     !!node.skipSSLVerify,
-    node.authType || '',
+    node.authType || 'basic',
     node.principal || '',
     node.keytabPath || '',
     node.krb5Config || '',
   ]
+}
+
+function matchesConnection(saved, connected) {
+  if (!saved) return false
+  const activeArgs = connectionArgs(connected)
+  return connectionArgs(saved).every((value, i) => value === activeArgs[i])
 }
 
 const authOptions = computed(() => [
@@ -318,6 +330,26 @@ const saveConnections = async (next) => {
       message.error(t('common.saveFailed', { msg: err }))
       return false
     }
+    const session = activeConnection.value
+    const profile = connectedProfile.value
+    if (session && profile) {
+      const saved = next.find(node => node.id === profile.id)
+      if (!matchesConnection(saved, profile)) {
+        try {
+          await Disconnect(session.id)
+          if (activeConnection.value?.id === session.id) {
+            activeConnection.value = null
+            connectedProfile.value = null
+            message.info(t('conn.reconnectAfterChange'))
+          }
+        } catch (e) {
+          // The profile was saved, but don't pretend the live session moved.
+          message.warning(t('conn.disconnectUnconfirmed', {msg: e.message}))
+        }
+      } else if (saved.name !== session.name) {
+        activeConnection.value = {...session, name: saved.name}
+      }
+    }
     esNodes.value = next
     return true
   } catch (e) {
@@ -350,9 +382,6 @@ const saveNode = async () => {
 
 const deleteNode = async (id) => {
   if (!await saveConnections(esNodes.value.filter(node => node.id !== id))) return
-  if (selectedNodeId.value === id) {
-    selectedNodeId.value = null
-  }
   message.success(t('common.saveSuccess'))
 }
 
@@ -548,18 +577,13 @@ const selectNode = async (node) => {
   spin_loading.value = true
   const args = connectionArgs(node)
   try {
-    const err = await TestClient(...args)
-    if (err !== "") {
-      message.error(t('conn.connectFailed', { msg: err }))
-      return
-    }
     const result = await SetConnect(node.name, ...args)
     if (result.err !== "") {
       message.error(t('conn.connectFailed', { msg: result.err }))
       return
     }
-    activeConnectionId.value = result.connectionId
-    selectedNodeId.value = node.id
+    connectedProfile.value = {...node}
+    activeConnection.value = {id: result.connectionId, name: node.name, host: node.host}
     message.success(t('conn.connectSuccess'))
     emitter.emit('menu_select', "节点")
     emitter.emit('selectNode', node)

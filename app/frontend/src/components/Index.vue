@@ -27,7 +27,7 @@
                @keydown.enter="search"/>
 
       <n-button :render-icon="renderIcon(SearchFilled)" @click="search"></n-button>
-      <n-button :render-icon="renderIcon(AddFilled)" @click="openCreateIndex">{{ t('index.addIndex') }}</n-button>
+      <n-button :render-icon="renderIcon(AddFilled)" :disabled="!activeConnectionId" @click="openCreateIndex">{{ t('index.addIndex') }}</n-button>
       <n-button :render-icon="renderIcon(DriveFileMoveTwotone)" @click="downloadAllDataCsv">{{ t('common.exportCsv') }}</n-button>
       <n-button :render-icon="renderIcon(AnnouncementOutlined)" @click="queryAlias">{{ t('index.readAlias') }}</n-button>
       <n-button :loading="downloadIndexConfig.loading" :render-icon="renderIcon(DriveFileMoveTwotone)"
@@ -37,7 +37,7 @@
 
     </n-flex>
 
-    <n-spin :show="loading" :description="t('app.connecting')">
+    <n-spin :show="tableBusy" :description="t('app.connecting')">
       <n-data-table
           ref="tableRef"
           v-model:checked-row-keys="selectedRowKeys"
@@ -51,8 +51,8 @@
       />
     </n-spin>
     <n-flex align="center">
-      <n-dropdown :options="bulk_options">
-        <n-button>{{ t('index.batchAction') }}</n-button>
+      <n-dropdown :options="bulkOptions" @select="confirmBatchDelete">
+        <n-button :disabled="!selectedRowKeys.length || tableBusy">{{ t('index.batchAction') }}</n-button>
       </n-dropdown>
       <n-text> {{ t('index.selectedRows', { count: selectedRowKeys.length }) }}</n-text>
     </n-flex>
@@ -84,7 +84,7 @@
       </n-drawer-content>
     </n-drawer>
 
-    <n-drawer v-model:show="CreateIndexDrawerVisible" style="width: 38.2%">
+    <n-drawer v-model:show="CreateIndexDrawerVisible" :mask-closable="!addIndexLoading" style="width: 38.2%">
       <n-drawer-content style="text-align: left;" :title="t('index.createIndex')">
         <n-form
             ref="formRef"
@@ -98,27 +98,40 @@
             style="text-align: left;"
         >
           <n-form-item :label="t('index.fromTemplate')" path="template">
-            <n-select v-model:value="indexConfig.template" :options="templateOptions" clearable
+            <n-select v-model:value="indexConfig.template" :options="templateOptions" :loading="templateLoading" clearable
                       :placeholder="t('index.templateOptional')"/>
           </n-form-item>
           <n-form-item :label="t('index.indexName')" path="name">
             <n-input v-model:value="indexConfig.name"/>
           </n-form-item>
-          <n-form-item :label="t('index.primaryShards')" path="numberOfShards">
-            <n-input-number v-model:value="indexConfig.numberOfShards"/>
-          </n-form-item>
-          <n-form-item :label="t('index.replicas')" path="numberOfReplicas">
-            <n-input-number v-model:value="indexConfig.numberOfReplicas"/>
-          </n-form-item>
-          <n-p>{{ t('index.mapping') }}</n-p>
-          <n-form-item path="mapping">
-            <n-input v-model:value="indexConfig.mapping" :placeholder='JSON.stringify({"properties":{"created_at":{"type":"date","format":"yyyy-MM-dd HH:mm:ss"}}}, null, 2)' style="min-height: 300px; max-height: 800px;"
-                     type="textarea"/>
-          </n-form-item>
+          <template v-if="indexConfig.template">
+            <n-p depth="3">{{ t('index.templateOverrides') }}</n-p>
+            <n-form-item :label="t('index.primaryShards')">
+              <n-input-number v-model:value="templateOverrides.shards" :min="1" :precision="0" clearable
+                              :placeholder="t('index.inheritFromTemplate')"/>
+            </n-form-item>
+            <n-form-item :label="t('index.replicas')">
+              <n-input-number v-model:value="templateOverrides.replicas" :min="0" :precision="0" clearable
+                              :placeholder="t('index.inheritFromTemplate')"/>
+            </n-form-item>
+          </template>
+          <template v-else>
+            <n-form-item :label="t('index.primaryShards')" path="numberOfShards">
+              <n-input-number v-model:value="indexConfig.numberOfShards" :min="1" :precision="0"/>
+            </n-form-item>
+            <n-form-item :label="t('index.replicas')" path="numberOfReplicas">
+              <n-input-number v-model:value="indexConfig.numberOfReplicas" :min="0" :precision="0"/>
+            </n-form-item>
+            <n-p>{{ t('index.mapping') }}</n-p>
+            <n-form-item path="mapping">
+              <n-input v-model:value="indexConfig.mapping" :placeholder='JSON.stringify({"properties":{"created_at":{"type":"date","format":"yyyy-MM-dd HH:mm:ss"}}}, null, 2)' style="min-height: 300px; max-height: 800px;"
+                        type="textarea"/>
+            </n-form-item>
+          </template>
         </n-form>
         <template #footer>
           <n-space justify="end">
-            <n-button @click="CreateIndexDrawerVisible = false">{{ t('common.cancel') }}</n-button>
+            <n-button :disabled="addIndexLoading" @click="CreateIndexDrawerVisible = false">{{ t('common.cancel') }}</n-button>
             <n-button :loading="addIndexLoading" type="primary" @click="addIndex">{{ t('common.save') }}</n-button>
           </n-space>
         </template>
@@ -215,12 +228,13 @@
 
     <!-- Settings 编辑 -->
     <n-modal v-model:show="settingsModal.show" preset="card"
+             :mask-closable="!settingsModal.saving" :close-on-esc="!settingsModal.saving" :closable="!settingsModal.saving"
              :title="t('index.editSettings') + ' - ' + settingsModal.index" style="width: 640px; text-align: left;">
       <n-alert type="info" :show-icon="true" style="margin-bottom: 12px;">{{ t('index.settingsEditWarning') }}</n-alert>
       <n-input v-model:value="settingsModal.content" type="textarea" :autosize="{minRows: 12, maxRows: 24}"
-               class="json-editor-input"/>
+               :disabled="settingsModal.saving" class="json-editor-input"/>
       <n-flex justify="end" style="margin-top: 12px;">
-        <n-button @click="settingsModal.show = false">{{ t('common.cancel') }}</n-button>
+        <n-button :disabled="settingsModal.saving" @click="settingsModal.show = false">{{ t('common.cancel') }}</n-button>
         <n-button type="primary" :loading="settingsModal.saving" @click="saveSettings">{{ t('common.save') }}</n-button>
       </n-flex>
     </n-modal>
@@ -229,8 +243,9 @@
 
 <script setup>
 import { useI18n } from 'vue-i18n'
-import {h, onMounted, ref} from "vue";
-import emitter from "../utils/eventBus";
+import {computed, h, ref, watch} from "vue";
+import {activeConnectionId} from '../utils/connection'
+import {buildIndexSettingsPatch} from '../utils/indexSettings.mjs'
 import {NButton, NDataTable, NDropdown, NIcon, NTag, NText, useDialog, useMessage} from 'naive-ui'
 import {
   createCsvContent,
@@ -248,13 +263,14 @@ import {
   CacheClear,
   CreateIndex,
   CreateIndexFromTemplate,
-  DeleteIndex,
+  DeleteIndexes,
   DownloadESIndex,
   Flush,
   GetDoc10,
   GetIndexAliases,
   GetIndexes,
   GetIndexInfo,
+  GetIndexSettings,
   GetIndexTemplates,
   MergeSegments,
   OpenCloseIndex,
@@ -272,6 +288,10 @@ const CreateIndexDrawerVisible = ref(false)
 const json_data = ref({})
 const drawer_title = ref("")
 const loading = ref(false)
+const searchLoading = ref(false)
+const aliasLoading = ref(false)
+const deleting = ref(false)
+const tableBusy = computed(() => loading.value || searchLoading.value || aliasLoading.value || deleting.value)
 const tableRef = ref();
 const formRef = ref();
 const indexConfig = ref({
@@ -281,6 +301,11 @@ const indexConfig = ref({
   mapping: "",
   template: null,
 });
+const addIndexLoading = ref(false)
+const templateOptions = ref([])
+const templateLoading = ref(false)
+const templateOverrides = ref({shards: null, replicas: null})
+let templateRequest = 0
 const data = ref([])
 const message = useMessage()
 const dialog = useDialog()
@@ -335,51 +360,41 @@ const downloadIndex = async () => {
   }
 };
 
-const selectNode = (node) => {
-  data.value = []
-  selectedRowKeys.value = []
-  aliases = []
-}
-
-onMounted(() => {
-  emitter.on('selectNode', selectNode)
-})
-
+let searchRequest = 0
 const search = async () => {
-  loading.value = true
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  const id = ++searchRequest
+  const isCurrent = () => id === searchRequest && connectionId === activeConnectionId.value
+  searchLoading.value = true
   try {
-    await getData(search_text.value)
+    const res = await GetIndexes(search_text.value)
+    if (!isCurrent()) return
+    if (res.err !== "") {
+      message.error(res.err)
+      return
+    }
+    const rows = res.results || []
+    const names = rows.map(row => row.index)
+    const visible = new Set(names)
+    data.value = rows
+    selectedRowKeys.value = selectedRowKeys.value.filter(name => visible.has(name))
+    pagination.value.page = 1
+    cacheData(names)
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
+  } finally {
+    if (isCurrent()) searchLoading.value = false
   }
-  loading.value = false
 }
 
 const cacheData = (indexes) => {
-  const key = 'es_king_indexes';
-  let values = []
-  const stored = localStorage.getItem(key);
-  if (stored) {
-    values = JSON.parse(stored)
-    for (let v of indexes) {
-      if (!values.includes(v)) {
-        values.push(v);
-      }
-    }
-  }
-  if (values) {
-    localStorage.setItem(key, JSON.stringify(values.slice(-1000)))
-  }
-}
-
-const getData = async (value) => {
-  const res = await GetIndexes(value)
-  if (res.err !== "") {
-    message.error(res.err)
-  } else {
-    data.value = res.results
-    cacheData(res.results.map(item => item.index))
-  }
+  try {
+    const key = 'es_king_indexes'
+    const cached = JSON.parse(localStorage.getItem(key) || '[]')
+    const values = new Set([...(Array.isArray(cached) ? cached : []), ...indexes])
+    localStorage.setItem(key, JSON.stringify([...values].slice(-1000)))
+  } catch { /* Autocomplete cache must not break index search. */ }
 }
 
 const pageKey = 'esKing:index:pageKey'
@@ -396,8 +411,29 @@ const pagination = ref({
     pagination.value.page = 1
     localStorage.setItem(pageKey, pageSize.toString())
   },
-  itemCount: data.value.length
 })
+
+const emptySettingsModal = () => ({show: false, index: '', content: '', baseline: null, connectionId: '', saving: false})
+const settingsModal = ref(emptySettingsModal())
+let settingsRequest = 0
+
+watch(activeConnectionId, () => {
+  ++searchRequest
+  searchLoading.value = false
+  aliasLoading.value = false
+  deleting.value = false
+  data.value = []
+  selectedRowKeys.value = []
+  pagination.value.page = 1
+  aliases = {}
+  ++templateRequest
+  templateOptions.value = []
+  templateLoading.value = false
+  addIndexLoading.value = false
+  CreateIndexDrawerVisible.value = false
+  ++settingsRequest
+  settingsModal.value = emptySettingsModal()
+}, {flush: 'sync'})
 
 const getType = (value) => {
   const type = {
@@ -630,28 +666,7 @@ const mergeSegmentsFunc = async (row) => {
     await search()
   }
 }
-const deleteIndex = async (row) => {
-  dialog.info({
-    title: t('common.warning'),
-    content: t('index.confirmDelete', { name: row.index }),
-    positiveText: t('common.confirm'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: async () => {
-      await deleteIndexFunc(row)
-    }
-  })
-}
-const deleteIndexFunc = async (row) => {
-  const res = await DeleteIndex(row.index)
-  if (res.err !== "") {
-    message.error(res.err)
-  } else {
-    json_data.value = formattedJson(res.result)
-    drawer_title.value = row.index
-    drawerVisible.value = true
-    await search()
-  }
-}
+const deleteIndex = (row) => confirmIndexDeletion([row.index])
 const openCloseIndex = async (row) => {
   const res = await OpenCloseIndex(row.index, row.status)
   if (res.err !== "") {
@@ -694,79 +709,69 @@ const clearCache = async (row) => {
     await search()
   }
 }
-const addIndexLoading = ref(false)
 
 // 打开创建索引抽屉时加载模板列表
 const openCreateIndex = async () => {
+  const connectionId = activeConnectionId.value
+  if (!connectionId || addIndexLoading.value) return
+  const request = ++templateRequest
+  const isCurrent = () => request === templateRequest && connectionId === activeConnectionId.value
   indexConfig.value.template = null
+  templateOverrides.value = {shards: null, replicas: null}
+  templateOptions.value = []
   CreateIndexDrawerVisible.value = true
-  const res = await GetIndexTemplates()
-  if (res.err === "" && Array.isArray(res.results)) {
-    templateOptions.value = res.results.map(tpl => {
+  templateLoading.value = true
+  try {
+    const res = await GetIndexTemplates(connectionId)
+    if (!isCurrent() || !CreateIndexDrawerVisible.value) return
+    if (res.err !== "") {
+      message.error(res.err)
+      return
+    }
+    templateOptions.value = (res.results || []).map(tpl => {
       const patterns = Array.isArray(tpl.index_patterns) ? tpl.index_patterns.join(', ') : ''
       return {label: patterns ? `${tpl.name} (${patterns})` : tpl.name, value: tpl.name}
     })
+  } catch (e) {
+    if (isCurrent() && CreateIndexDrawerVisible.value) message.error(e.message)
+  } finally {
+    if (isCurrent()) templateLoading.value = false
   }
 }
 
-const templateOptions = ref([])
-
 const addIndex = async () => {
-  formRef.value?.validate(async (errors) => {
-    if (!errors) {
-      if (indexConfig.value.template) {
-        await createIndexFromTemplate()
-        return
-      }
-      if (indexConfig.value.mapping) {
-        const err = isValidJson(indexConfig.value.mapping)
-        if (!err) {
-          message.error(t('index.invalidMapping'))
-          return
-        }
-      }
-
-      addIndexLoading.value = true
-      try {
-        const res = await CreateIndex(indexConfig.value.name, indexConfig.value.numberOfShards, indexConfig.value.numberOfReplicas, indexConfig.value.mapping)
-        if (res.err !== "") {
-          message.error(res.err)
-        } else {
-          message.success(t('index.indexCreated', { name: indexConfig.value.name }))
-          await search()
-        }
-      } catch (e) {
-        message.error(e.message)
-      } finally {
-        addIndexLoading.value = false
-        CreateIndexDrawerVisible.value = false
-      }
-    } else {
-      message.error(t('common.fillRequired'))
-    }
-  })
-}
-
-const createIndexFromTemplate = async () => {
+  const connectionId = activeConnectionId.value
+  if (!connectionId || !formRef.value || addIndexLoading.value) return
+  const sameCluster = () => connectionId === activeConnectionId.value
   addIndexLoading.value = true
   try {
-    const res = await CreateIndexFromTemplate(
-        indexConfig.value.name,
-        indexConfig.value.template,
-        indexConfig.value.numberOfShards,
-        indexConfig.value.numberOfReplicas
-    )
+    try {
+      await formRef.value.validate()
+    } catch {
+      if (sameCluster()) message.error(t('common.fillRequired'))
+      return
+    }
+    if (!sameCluster() || !CreateIndexDrawerVisible.value) return
+    const {name, template, numberOfShards, numberOfReplicas, mapping} = indexConfig.value
+    if (!template && mapping && !isValidJson(mapping)) {
+      message.error(t('index.invalidMapping'))
+      return
+    }
+    const res = template
+        ? await CreateIndexFromTemplate({connectionId, indexName: name, templateName: template, ...templateOverrides.value})
+        : await CreateIndex(name, numberOfShards, numberOfReplicas, mapping)
+    if (!sameCluster()) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
-      message.success(t('index.indexCreated', {name: indexConfig.value.name}))
-      await search()
+      message.success(t('index.indexCreated', {name}))
       CreateIndexDrawerVisible.value = false
+      await search()
     }
   } catch (e) {
-    message.error(e.message)
+    if (sameCluster()) message.error(e.message)
   } finally {
-    addIndexLoading.value = false
+    if (sameCluster()) addIndexLoading.value = false
   }
 }
 
@@ -776,32 +781,32 @@ const downloadAllDataCsv = async () => {
 }
 
 const queryAlias = async () => {
-  loading.value = true
-  let name_lst = []
-  const start = (pagination.value.page - 1) * pagination.value.pageSize;
-  const end = start + pagination.value.pageSize;
-  let pagedData = data.value.slice(start, end);
-  for (const k in pagedData) {
-    name_lst.push(pagedData[k].index)
-  }
+  const connectionId = activeConnectionId.value
+  const rows = data.value
+  const start = (pagination.value.page - 1) * pagination.value.pageSize
+  const nameList = rows.slice(start, start + pagination.value.pageSize).map(row => row.index)
+  if (!connectionId || aliasLoading.value || !nameList.length) return
+  const sameCluster = () => connectionId === activeConnectionId.value
+  aliasLoading.value = true
   try {
-    const res = await GetIndexAliases(name_lst)
+    const res = await GetIndexAliases(nameList)
+    if (!sameCluster() || rows !== data.value) return
     if (res.err !== "") {
-      loading.value = false
       message.error(res.err)
       return
     }
     aliases = {...aliases, ...res.result}
-    for (const k in data.value) {
-      const alias = aliases[data.value[k].index]
+    for (const row of rows) {
+      const alias = aliases[row.index]
       if (alias) {
-        data.value[k].alias = alias
+        row.alias = alias
       }
     }
   } catch (e) {
-    message.error(e.message)
+    if (sameCluster()) message.error(e.message)
+  } finally {
+    if (sameCluster()) aliasLoading.value = false
   }
-  loading.value = false
 }
 
 // ==================== 别名管理 ====================
@@ -975,86 +980,101 @@ const saveMapping = async () => {
   }
 }
 
-const settingsModal = ref({
-  show: false,
-  index: '',
-  content: '',
-  saving: false,
-})
-
 const editSettings = async (row) => {
-  const res = await GetIndexInfo(row.index)
-  if (res.err !== "") {
-    message.error(res.err)
-    return
-  }
-  const info = (res.result && res.result[row.index]) || {}
-  const settings = (info.settings && info.settings.index) || {}
-  settingsModal.value = {
-    show: true,
-    index: row.index,
-    content: JSON.stringify({index: settings}, null, 2),
-    saving: false,
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  const request = ++settingsRequest
+  const isCurrent = () => request === settingsRequest && connectionId === activeConnectionId.value
+  try {
+    const res = await GetIndexSettings(connectionId, row.index)
+    if (!isCurrent()) return
+    if (res.err !== "") {
+      message.error(res.err)
+      return
+    }
+    const baseline = res.result?.[row.index]?.settings
+    if (!baseline || typeof baseline !== 'object' || Array.isArray(baseline)) {
+      message.error(t('index.invalidSettings'))
+      return
+    }
+    settingsModal.value = {
+      show: true, index: row.index, content: JSON.stringify(baseline, null, 2), baseline, connectionId, saving: false,
+    }
+  } catch (e) {
+    if (isCurrent()) message.error(e.message)
   }
 }
 
 const saveSettings = async () => {
-  if (!isValidJson(settingsModal.value.content)) {
+  const draft = settingsModal.value
+  const isCurrent = () => draft === settingsModal.value && draft.connectionId === activeConnectionId.value
+  if (!draft.show || draft.saving || !draft.connectionId || !isCurrent()) return
+  let patch
+  try {
+    patch = buildIndexSettingsPatch(draft.baseline, draft.content)
+  } catch {
     message.error(t('index.invalidSettings'))
     return
   }
-  settingsModal.value.saving = true
+  if (Object.keys(patch).length === 0) {
+    message.info(t('index.settingsNoChanges'))
+    return
+  }
+  draft.saving = true
   try {
-    const res = await UpdateIndexSettings(settingsModal.value.index, settingsModal.value.content)
+    const res = await UpdateIndexSettings(draft.connectionId, draft.index, JSON.stringify(patch))
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
       message.success(t('index.settingsSaved'))
-      settingsModal.value.show = false
+      settingsModal.value = emptySettingsModal()
+      await search()
     }
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    settingsModal.value.saving = false
+    if (isCurrent()) draft.saving = false
   }
 }
 
-const bulk_delete = async () => {
-  loading.value = true
-  let success_count = 0
-  for (const Key in selectedRowKeys.value) {
-    const res = await DeleteIndex(selectedRowKeys.value[Key])
-    if (res.err !== "") {
-      message.error(res.err)
-      break
-    } else {
-      success_count += 1
-    }
-  }
-  selectedRowKeys.value = []
-  message.success(t('index.downloadSuccess', { count: success_count }))
-  loading.value = false
-  await search()
-}
-const bulk_options = [
-  {
-    label: t('common.delete'),
-    key: 'bulk_delete',
-    props: {
-      onClick: async () => {
-        dialog.info({
-          title: t('common.warning'),
-          content: t('index.confirmBatchDelete', { names: selectedRowKeys.value }),
-          positiveText: t('common.confirm'),
-          negativeText: t('common.cancel'),
-          onPositiveClick: async () => {
-            await bulk_delete()
-          }
-        })
+const confirmIndexDeletion = (selected) => {
+  const connectionId = activeConnectionId.value
+  const visible = new Set(data.value.map(row => row.index))
+  const indexes = [...new Set(selected)].filter(name => visible.has(name))
+  if (!connectionId || !indexes.length || deleting.value) return
+  const sameCluster = () => connectionId === activeConnectionId.value
+  dialog.warning({
+    title: t('common.warning'),
+    content: indexes.length === 1
+        ? t('index.confirmDelete', {name: indexes[0]})
+        : t('index.confirmBatchDelete', {names: indexes.join(', ')}),
+    positiveText: t('common.confirm'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      if (!sameCluster()) {
+        message.warning(t('common.clusterChanged'))
+        return
+      }
+      if (deleting.value) return
+      deleting.value = true
+      try {
+        const res = await DeleteIndexes(connectionId, indexes)
+        if (!sameCluster()) return
+        if (res.err !== "") message.error(res.err)
+        else message.success(t('index.downloadSuccess', {count: indexes.length}))
+        await search()
+      } catch (e) {
+        if (sameCluster()) message.error(e.message)
+      } finally {
+        if (sameCluster()) deleting.value = false
       }
     }
-  },
-]
+  })
+}
+
+const confirmBatchDelete = () => confirmIndexDeletion(selectedRowKeys.value)
+const bulkOptions = computed(() => [{label: t('common.delete'), key: 'delete'}])
 </script>
 
 <style scoped>

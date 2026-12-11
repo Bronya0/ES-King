@@ -66,7 +66,7 @@
 </template>
 
 <script setup>
-import {computed, onMounted, ref, shallowRef, watch} from 'vue'
+import {computed, defineAsyncComponent, onMounted, ref, shallowRef, watch} from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   darkTheme,
@@ -90,7 +90,6 @@ import Core from './components/Core.vue'
 import Nodes from './components/Nodes.vue'
 import Index from './components/Index.vue'
 import Docs from './components/Docs.vue'
-import Rest from './components/Rest.vue'
 import Conn from './components/Conn.vue'
 import Task from './components/Task.vue'
 import Snapshot from './components/Snapshot.vue'
@@ -111,6 +110,8 @@ import {
 } from '@vicons/material'
 import hljs from 'highlight.js/lib/core'
 import json from 'highlight.js/lib/languages/json'
+
+const Rest = defineAsyncComponent(() => import('./components/Rest.vue'))
 
 const { t, locale } = useI18n()
 

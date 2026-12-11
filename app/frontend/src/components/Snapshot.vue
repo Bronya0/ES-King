@@ -3,6 +3,14 @@
     <n-flex align="center">
       <h2>{{ t('snapshot.title') }}</h2>
     </n-flex>
+    <n-alert v-if="snapFailures.length && (activeTab === 'snapshot' || activeTab === 'restore')"
+             type="warning" :title="t('snapshot.incompleteSnapshotList', {count: snapFailures.length})">
+      <ul class="snapshot-failures">
+        <li v-for="failure in snapFailures" :key="failure.repository">
+          <strong>{{ failure.repository }}</strong>: {{ failure.reason }}
+        </li>
+      </ul>
+    </n-alert>
     <n-tabs v-model:value="activeTab" type="line" animated>
       <n-tab-pane name="repo" :tab="t('snapshot.tabRepo')">
         <n-flex vertical>
@@ -42,7 +50,7 @@
       <n-tab-pane name="snapshot" :tab="t('snapshot.tabSnapshot')">
         <n-flex vertical>
           <n-flex align="center">
-            <n-button :render-icon="renderIcon(RefreshOutlined)" text @click="getSnapshots">{{ t('common.refresh') }}</n-button>
+            <n-button :render-icon="renderIcon(RefreshOutlined)" :disabled="snapLoading" text @click="getSnapshots">{{ t('common.refresh') }}</n-button>
             <n-button :render-icon="renderIcon(AddFilled)" @click="snapForm.show = true">{{ t('snapshot.createSnapshot') }}</n-button>
           </n-flex>
           <n-spin :show="snapLoading" :description="t('app.loading')">
@@ -290,19 +298,23 @@ const repoSelectOptions = computed(() => {
   return repoData.value.map(r => ({label: r.name, value: r.name}))
 })
 
+const latestLoads = new WeakMap()
 const loadClusterData = async (loading, load, apply) => {
   const connectionId = activeConnectionId.value
   if (!connectionId) return
+  const token = Symbol()
+  latestLoads.set(loading, token)
+  const isCurrent = () => connectionId === activeConnectionId.value && latestLoads.get(loading) === token
   loading.value = true
   try {
     const res = await load()
-    if (connectionId !== activeConnectionId.value) return
+    if (!isCurrent()) return
     if (res.err !== "") message.error(res.err)
     else apply(res)
   } catch (e) {
-    if (connectionId === activeConnectionId.value) message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    if (connectionId === activeConnectionId.value) loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -372,6 +384,7 @@ const repoColumns = computed(() => [
 // ==================== 快照管理 ====================
 const snapLoading = ref(false)
 const snapData = ref([])
+const snapFailures = ref([])
 
 const snapForm = ref({
   show: false,
@@ -388,6 +401,7 @@ const snapDetail = ref({
 
 const getSnapshots = () => loadClusterData(snapLoading, GetSnapshots, res => {
   snapData.value = (res.results || []).sort((a, b) => (b.start_time || '').localeCompare(a.start_time || ''))
+  snapFailures.value = res.failures || []
 })
 
 const handleCreateSnapshot = async () => {
@@ -492,21 +506,17 @@ const emptyRestoreForm = () => ({
 })
 
 const restoreForm = ref(emptyRestoreForm())
-const restoreSnapOptions = ref([])
+const restoreSnapOptions = computed(() => snapData.value
+    .filter(snap => snap.repository === restoreForm.value.repository && snap.state === 'SUCCESS')
+    .map(snap => ({label: snap.snapshot, value: snap.snapshot})))
 const restoreStatusLoading = ref(false)
 const restoreStatusData = ref([])
 
 const onRestoreRepoChange = async (repo) => {
-  const connectionId = activeConnectionId.value
-  restoreSnapOptions.value = []
   restoreForm.value.snapshot = null
-  if (!connectionId || !repo) return
-  if (snapData.value.length === 0) {
+  if (repo && !snapLoading.value && snapData.value.length === 0) {
     await getSnapshots()
   }
-  if (connectionId !== activeConnectionId.value || restoreForm.value.repository !== repo) return
-  const filtered = snapData.value.filter(s => s.repository === repo && s.state === 'SUCCESS')
-  restoreSnapOptions.value = filtered.map(s => ({label: s.snapshot, value: s.snapshot}))
 }
 
 const handleRestore = () => {
@@ -826,10 +836,10 @@ const ilmColumns = computed(() => [
 const selectNode = () => {
   repoData.value = []
   snapData.value = []
+  snapFailures.value = []
   slmData.value = []
   ilmData.value = []
   restoreForm.value = emptyRestoreForm()
-  restoreSnapOptions.value = []
   restoreStatusData.value = []
   for (const loading of [repoLoading, snapLoading, slmLoading, ilmLoading, restoreStatusLoading]) {
     loading.value = false
@@ -855,6 +865,14 @@ onUnmounted(() => emitter.off('selectNode', selectNode))
 </script>
 
 <style scoped>
+.snapshot-failures {
+  max-height: 140px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding-inline-start: 20px;
+}
+
 .json-editor-input :deep(textarea) {
   text-align: left !important;
   font-family: Consolas, Monaco, monospace;

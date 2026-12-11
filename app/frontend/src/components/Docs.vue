@@ -75,9 +75,9 @@
           </n-spin>
 
           <n-flex align="center">
-            <n-button size="small" :disabled="from <= 0" @click="prevPage">{{ t('docs.prevPage') }}</n-button>
+            <n-button size="small" :disabled="loading || from <= 0" @click="prevPage">{{ t('docs.prevPage') }}</n-button>
             <n-text>{{ t('docs.pageInfo', {from: total === 0 ? 0 : from + 1, to: from + docs.length, total}) }}</n-text>
-            <n-button size="small" :disabled="from + pageSize >= total || docs.length === 0" @click="nextPage">
+            <n-button size="small" :disabled="loading || from + pageSize >= total || docs.length === 0" @click="nextPage">
               {{ t('docs.nextPage') }}
             </n-button>
             <n-select v-model:value="pageSize" :options="pageSizeOptions" style="width: 100px" size="small"
@@ -168,11 +168,11 @@
           </n-flex>
           <n-flex align="center" justify="space-between">
             <n-text depth="3">{{ importFormat === 'csv' ? t('docs.csvHint') : t('docs.jsonHint') }}</n-text>
-            <n-tag v-if="parsedDocCount > 0" type="success" size="small" round>
-              {{ t('docs.recordsReady', { count: parsedDocCount }) }}
+            <n-tag v-if="importPreview.count > 0" type="success" size="small" round>
+              {{ t('docs.recordsReady', { count: importPreview.count }) }}
             </n-tag>
-            <n-tag v-else-if="importData.trim() && parseErrorMessage" type="error" size="small" round>
-              {{ parseErrorMessage }}
+            <n-tag v-else-if="importPreview.error" type="error" size="small" round>
+              {{ importPreview.error }}
             </n-tag>
           </n-flex>
           <n-input
@@ -187,7 +187,7 @@
             <n-button
                 type="primary"
                 :loading="importLoading"
-                :disabled="!importIndex || !importData.trim()"
+                :disabled="!importIndex || !importPreview.count"
                 :render-icon="renderIcon(UploadFilled)"
                 @click="importDocs"
             >
@@ -235,10 +235,11 @@
 
 <script setup>
 import {useI18n} from 'vue-i18n'
-import {computed, h, onActivated, onMounted, onUnmounted, ref, watch} from "vue";
-import emitter from "../utils/eventBus";
+import {computed, h, ref, watch} from "vue";
+import {activeConnectionId} from '../utils/connection'
 import {NButton, NDropdown, NIcon, NRadioButton, NRadioGroup, NTag, NTooltip, useDialog, useMessage} from 'naive-ui'
 import {formatNumber, isValidJson, refColumns, renderIcon} from "../utils/common";
+import {CsvImportError, parseCsvDocuments} from '../utils/csvImport.mjs'
 import {
   AddFilled, DeleteFilled, DriveFileMoveTwotone, MoreVertFilled, RefreshOutlined, SearchFilled, UploadFilled
 } from "@vicons/material";
@@ -261,26 +262,19 @@ const dialog = useDialog()
 const activeTab = ref('browse')
 
 // ==================== 索引下拉 ====================
-const loadCachedIndexes = () => {
-  try {
-    const raw = localStorage.getItem('es_king_indexes')
-    if (raw) {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr) && arr.length > 0) {
-        return arr.map(idx => ({label: idx, value: idx}))
-      }
-    }
-  } catch (e) {}
-  return []
-}
-
-const indexOptions = ref(loadCachedIndexes())
+const indexOptions = ref([])
 const indexLoading = ref(false)
+let indexRequest = 0
 
 const loadIndexes = async () => {
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  const id = ++indexRequest
+  const isCurrent = () => id === indexRequest && connectionId === activeConnectionId.value
   indexLoading.value = true
   try {
     const res = await GetIndexes("")
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
       return
@@ -290,18 +284,14 @@ const loadIndexes = async () => {
     try {
       const key = 'es_king_indexes'
       const stored = localStorage.getItem(key)
-      let values = stored ? JSON.parse(stored) : []
-      for (const v of idxs) {
-        if (!values.includes(v)) {
-          values.push(v)
-        }
-      }
-      localStorage.setItem(key, JSON.stringify(values.slice(-1000)))
+      const values = stored ? JSON.parse(stored) : []
+      const names = new Set([...(Array.isArray(values) ? values : []), ...idxs])
+      localStorage.setItem(key, JSON.stringify([...names].slice(-1000)))
     } catch (e) {}
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    indexLoading.value = false
+    if (isCurrent()) indexLoading.value = false
   }
 }
 
@@ -313,57 +303,59 @@ const total = ref(0)
 const from = ref(0)
 const pageSize = ref(10)
 const loading = ref(false)
+let browseRequest = 0
+let appliedQuery = ''
 
 const pageSizeOptions = [10, 20, 50, 100].map(v => ({label: String(v), value: v}))
 
 const resetBrowse = () => {
+  ++browseRequest
+  loading.value = false
   from.value = 0
   docs.value = []
   total.value = 0
+  appliedQuery = ''
   if (browseIndex.value) {
-    searchDocs()
+    newSearch()
   }
 }
 
-const prevPage = () => {
-  from.value = Math.max(0, from.value - pageSize.value)
-  searchDocs()
-}
-
-const nextPage = () => {
-  from.value = from.value + pageSize.value
-  searchDocs()
-}
+const prevPage = () => searchDocs(Math.max(0, from.value - pageSize.value))
+const nextPage = () => searchDocs(from.value + pageSize.value)
 
 // 新搜索从第一页开始，翻页保留偏移量
-const newSearch = () => {
-  from.value = 0
-  searchDocs()
-}
+const newSearch = () => searchDocs(0, queryDsl.value)
 
-const searchDocs = async () => {
-  if (!browseIndex.value) {
+const searchDocs = async (offset = from.value, query = appliedQuery) => {
+  const index = browseIndex.value
+  const connectionId = activeConnectionId.value
+  if (!connectionId || !index) {
     message.warning(t('docs.selectIndexFirst'))
     return
   }
-  if (queryDsl.value && !isValidJson(queryDsl.value)) {
+  if (query.trim() && !isValidJson(query)) {
     message.error(t('docs.invalidQuery'))
     return
   }
+  const id = ++browseRequest
+  const isCurrent = () => id === browseRequest && connectionId === activeConnectionId.value
   loading.value = true
   try {
-    const res = await SearchDocs(browseIndex.value, queryDsl.value, from.value, pageSize.value)
+    const res = await SearchDocs(index, query, offset, pageSize.value)
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
       return
     }
-    const result = res.result || {}
-    docs.value = (result.hits && result.hits.hits) || []
-    total.value = (result.hits && result.hits.total && result.hits.total.value) || 0
+    const hits = res.result?.hits
+    docs.value = hits?.hits || []
+    total.value = typeof hits?.total === 'number' ? hits.total : (hits?.total?.value ?? 0)
+    from.value = offset
+    appliedQuery = query
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -431,44 +423,70 @@ const docDetail = ref({
   content: '',
   editing: false,
   saving: false,
-  docId: '',
+  target: null,
+  version: null,
 })
+let detailRequest = 0
+
+const requireCurrentConnection = (connectionId) => {
+  if (connectionId && connectionId === activeConnectionId.value) return true
+  message.warning(t('common.clusterChanged'))
+  return false
+}
 
 const handleDocAction = async (opKey, row) => {
+  const target = {
+    connectionId: activeConnectionId.value,
+    index: row._index,
+    id: row._id,
+    routing: row._routing ?? row.fields?._routing?.[0] ?? '',
+  }
+  if (!target.connectionId || !target.index || !target.id) return
+  const sameCluster = () => target.connectionId === activeConnectionId.value
   if (opKey === 'view' || opKey === 'edit') {
-    if (opKey === 'view') {
-      const res = await GetDoc(browseIndex.value, row._id)
+    const id = ++detailRequest
+    const isCurrent = () => id === detailRequest && sameCluster() && docs.value.includes(row)
+    try {
+      const res = await GetDoc(target)
+      if (!isCurrent()) return
       if (res.err !== "") {
         message.error(res.err)
         return
       }
-      docDetail.value = {
-        show: true, editing: false, saving: false,
-        title: `${browseIndex.value} / ${row._id}`,
-        content: JSON.stringify(res.result, null, 2),
-        docId: row._id,
+      const editing = opKey === 'edit'
+      const {source, json, version} = res.result
+      if (editing && (!source || !version)) {
+        message.warning(t('docs.editUnavailable'))
+        return
       }
-    } else {
       docDetail.value = {
-        show: true, editing: true, saving: false,
-        title: `${browseIndex.value} / ${row._id}`,
-        content: JSON.stringify(row._source || {}, null, 2),
-        docId: row._id,
+        show: true, editing, saving: false,
+        title: `${target.index} / ${target.id}`,
+        content: editing ? source : json,
+        target, version,
       }
+    } catch (e) {
+      if (isCurrent()) message.error(e.message)
     }
   } else if (opKey === 'delete') {
     dialog.warning({
       title: t('common.warning'),
-      content: t('docs.confirmDeleteDoc', {id: row._id}),
+      content: t('docs.confirmDeleteDoc', {id: target.id, index: target.index}),
       positiveText: t('common.confirm'),
       negativeText: t('common.cancel'),
       onPositiveClick: async () => {
-        const res = await DeleteDoc(browseIndex.value, row._id)
-        if (res.err !== "") {
-          message.error(res.err)
-        } else {
-          message.success(t('docs.docDeleted', {id: row._id}))
-          await searchDocs()
+        if (!requireCurrentConnection(target.connectionId)) return
+        try {
+          const res = await DeleteDoc(target)
+          if (!sameCluster()) return
+          if (res.err !== "") {
+            message.error(res.err)
+          } else {
+            message.success(t('docs.docDeleted', {id: target.id}))
+            if (browseIndex.value) await searchDocs()
+          }
+        } catch (e) {
+          if (sameCluster()) message.error(e.message)
         }
       }
     })
@@ -476,24 +494,28 @@ const handleDocAction = async (opKey, row) => {
 }
 
 const saveDoc = async () => {
-  if (!isValidJson(docDetail.value.content)) {
+  const detail = docDetail.value
+  if (detail.saving || !detail.target || !requireCurrentConnection(detail.target.connectionId)) return
+  if (!detail.content.trimStart().startsWith('{') || !isValidJson(detail.content)) {
     message.error(t('docs.invalidDocJson'))
     return
   }
-  docDetail.value.saving = true
+  detail.saving = true
+  const isCurrent = () => detail === docDetail.value && detail.target.connectionId === activeConnectionId.value
   try {
-    const res = await UpdateDoc(browseIndex.value, docDetail.value.docId, docDetail.value.content)
+    const res = await UpdateDoc(detail.target, detail.version, detail.content)
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
       message.success(t('docs.docUpdated'))
-      docDetail.value.show = false
-      await searchDocs()
+      detail.show = false
+      if (browseIndex.value) await searchDocs()
     }
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    docDetail.value.saving = false
+    detail.saving = false
   }
 }
 
@@ -535,25 +557,31 @@ const submitAddDoc = async () => {
 }
 
 const confirmDeleteByQuery = () => {
-  if (!browseIndex.value) {
+  const index = browseIndex.value
+  const connectionId = activeConnectionId.value
+  const query = queryDsl.value
+  if (!index) {
     message.warning(t('docs.selectIndexFirst'))
     return
   }
-  if (!queryDsl.value) {
+  if (!query.trim()) {
     message.warning(t('docs.deleteByQueryNeedQuery'))
     return
   }
   dialog.error({
     title: t('common.warning'),
-    content: t('docs.confirmDeleteByQuery', {index: browseIndex.value}),
+    content: t('docs.confirmDeleteByQuery', {index}),
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
-      const res = await DeleteByQuery(browseIndex.value, queryDsl.value)
-      if (res.err !== "") {
-        message.error(res.err)
-      } else {
-        message.success(t('docs.deleteByQuerySubmitted'))
+      if (!requireCurrentConnection(connectionId)) return
+      try {
+        const res = await DeleteByQuery(connectionId, index, query)
+        if (connectionId !== activeConnectionId.value) return
+        if (res.err !== "") message.error(res.err)
+        else message.success(t('docs.deleteByQuerySubmitted'))
+      } catch (e) {
+        if (connectionId === activeConnectionId.value) message.error(e.message)
       }
     }
   })
@@ -566,6 +594,7 @@ const statsSize = ref(10)
 const statsData = ref([])
 const statsLoading = ref(false)
 const cardinality = ref(null)
+let statsRequest = 0
 
 const statsColumns = computed(() => refColumns([
   {title: t('docs.colValue'), key: 'key'},
@@ -576,6 +605,7 @@ const statsColumns = computed(() => refColumns([
 ]))
 
 const queryFieldStats = async () => {
+  const connectionId = activeConnectionId.value
   if (!statsIndex.value) {
     message.warning(t('docs.selectIndexFirst'))
     return
@@ -584,10 +614,13 @@ const queryFieldStats = async () => {
     message.warning(t('docs.inputFieldFirst'))
     return
   }
+  const id = ++statsRequest
+  const isCurrent = () => id === statsRequest && connectionId === activeConnectionId.value
   statsLoading.value = true
   cardinality.value = null
   try {
     const res = await GetFieldTopValues(statsIndex.value, statsField.value, statsSize.value)
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
       return
@@ -602,9 +635,9 @@ const queryFieldStats = async () => {
       cardinality.value = aggs.unique_count.value
     }
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    statsLoading.value = false
+    if (isCurrent()) statsLoading.value = false
   }
 }
 
@@ -666,105 +699,27 @@ Go Wails Desktop App,golang,2300,2026-03-01`
   }
 }
 
-// 简易 CSV 解析：支持双引号转义（引号内可含逗号/换行）
-const parseCsv = (text) => {
-  const rows = []
-  let row = []
-  let field = ''
-  let inQuotes = false
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"'
-          i++
-        } else {
-          inQuotes = false
-        }
-      } else {
-        field += ch
-      }
-    } else if (ch === '"') {
-      inQuotes = true
-    } else if (ch === ',') {
-      row.push(field)
-      field = ''
-    } else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && text[i + 1] === '\n') i++
-      row.push(field)
-      field = ''
-      if (row.some(v => v !== '')) rows.push(row)
-      row = []
-    } else {
-      field += ch
-    }
-  }
-  row.push(field)
-  if (row.some(v => v !== '')) rows.push(row)
-  return rows
-}
-
-const csvToDocs = (text) => {
-  const rows = parseCsv(text.trim())
-  if (rows.length < 2) {
-    throw new Error(t('docs.csvNeedHeader'))
-  }
-  const headers = rows[0].map(h => h.trim())
-  return rows.slice(1).map(row => {
-    const doc = {}
-    headers.forEach((h, i) => {
-      if (h !== "") {
-        doc[h] = row[i] ?? ''
-      }
-    })
-    return doc
-  })
-}
-
-const parsedDocCount = computed(() => {
+// Preview and submit deliberately share the same validated data.
+const importPreview = computed(() => {
   const raw = importData.value.trim()
-  if (!raw) return 0
-  if (importFormat.value === 'json') {
-    try {
-      const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? parsed.length : 0
-    } catch {
-      return 0
+  if (!raw) return {count: 0}
+  try {
+    if (importFormat.value === 'csv') {
+      const csvDocs = parseCsvDocuments(importData.value)
+      return {count: csvDocs.length, csvDocs}
     }
-  } else {
-    try {
-      const rows = parseCsv(raw)
-      return rows.length > 1 ? rows.length - 1 : 0
-    } catch {
-      return 0
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return {count: 0, error: t('docs.needJsonArray')}
+    if (!parsed.length) return {count: 0, error: t('docs.jsonImportEmpty')}
+    const invalid = parsed.findIndex(doc => !doc || typeof doc !== 'object' || Array.isArray(doc))
+    if (invalid !== -1) {
+      return {count: 0, error: t('docs.jsonImportInvalidDocument', {row: invalid + 1})}
     }
-  }
-})
-
-const parseErrorMessage = computed(() => {
-  const raw = importData.value.trim()
-  if (!raw) return ''
-  if (importFormat.value === 'json') {
-    try {
-      const parsed = JSON.parse(raw)
-      if (!Array.isArray(parsed)) {
-        return t('docs.needJsonArray')
-      }
-      return ''
-    } catch (e) {
-      return e.message
-    }
-  } else {
-    try {
-      const rows = parseCsv(raw)
-      if (rows.length < 2) {
-        return t('docs.csvNeedHeader')
-      }
-      return ''
-    } catch (e) {
-      return e.message
-    }
+    // Keep the original JSON text rather than rounding its numbers via JSON.stringify.
+    return {count: parsed.length, raw}
+  } catch (e) {
+    const error = e instanceof CsvImportError ? t(`docs.${e.key}`, e.params) : e.message
+    return {count: 0, error}
   }
 })
 
@@ -773,24 +728,11 @@ const importDocs = async () => {
     message.warning(t('docs.selectIndexFirst'))
     return
   }
-  let docsJSON
-  try {
-    if (importFormat.value === 'csv') {
-      docsJSON = JSON.stringify(csvToDocs(importData.value))
-    } else {
-      // Validate without serializing JavaScript Numbers back into the payload.
-      docsJSON = importData.value
-      if (!Array.isArray(JSON.parse(docsJSON))) {
-        message.error(t('docs.needJsonArray'))
-        return
-      }
-    }
-  } catch (e) {
-    message.error(t('docs.parseFailed', {msg: e.message}))
-    return
-  }
+  const {count, raw, csvDocs} = importPreview.value
+  if (!count || importLoading.value) return
   importLoading.value = true
   try {
+    const docsJSON = csvDocs ? JSON.stringify(csvDocs) : raw
     const res = await BulkImport(importIndex.value, docsJSON)
     if (res.err !== "") {
       message.error(res.err)
@@ -832,29 +774,23 @@ watch(activeTab, (tab) => {
 })
 
 // ==================== 生命周期 ====================
-const selectNode = async () => {
-  docs.value = []
-  total.value = 0
+watch(activeConnectionId, () => {
+  ++indexRequest
+  ++detailRequest
+  ++statsRequest
+  indexOptions.value = []
+  indexLoading.value = false
   browseIndex.value = null
+  resetBrowse()
   statsIndex.value = null
+  statsData.value = []
+  statsLoading.value = false
+  cardinality.value = null
   importIndex.value = null
-  await loadIndexes()
-}
-
-onMounted(() => {
-  emitter.on('selectNode', selectNode)
+  docDetail.value.show = false
+  addDoc.value.show = false
   loadIndexes()
-})
-
-onActivated(() => {
-  if (indexOptions.value.length === 0) {
-    loadIndexes()
-  }
-})
-
-onUnmounted(() => {
-  emitter.off('selectNode', selectNode)
-})
+}, {immediate: true, flush: 'sync'})
 </script>
 
 <style scoped>

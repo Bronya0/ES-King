@@ -23,10 +23,13 @@
     <template #subtitle>
       <n-tooltip>
         <template #trigger>
-          <n-tag v-if="subtitle" :type=title_tag>{{ subtitle }}</n-tag>
-          <n-p v-else>{{ desc }}</n-p>
+          <n-tag :type="activeConnection ? title_tag : 'default'">{{ subtitle }}</n-tag>
         </template>
-        {{ t('header.health', { status: title_tag }) }}
+        <template v-if="activeConnection">
+          {{ activeConnection.host }}<br/>
+          {{ t('header.health', { status: title_tag }) }}
+        </template>
+        <template v-else>{{ subtitle }}</template>
       </n-tooltip>
     </template>
     <template #title>
@@ -75,13 +78,14 @@ import {
   ContentCopyFilled, HouseTwotone
 } from '@vicons/material'
 import icon from '../assets/images/appicon.png'
-import {h, onMounted, ref, shallowRef} from "vue";
+import {computed, h, onMounted, ref, shallowRef} from "vue";
 import {BrowserOpenURL, Quit, WindowMaximise, WindowMinimise, WindowUnmaximise} from "../../wailsjs/runtime";
 import {CheckUpdate} from '../../wailsjs/go/system/Update'
 import {useNotification} from 'naive-ui'
 import {openUrl, renderIcon} from "../utils/common";
 import {GetVersion, GetAppName} from "../../wailsjs/go/config/AppConfig";
 import emitter from "../utils/eventBus";
+import {activeConnection} from '../utils/connection'
 
 const { t } = useI18n()
 
@@ -100,8 +104,9 @@ let version = ref({
   body: "",
 })
 
-const desc = t('header.desc')
-const subtitle = ref("")
+const subtitle = computed(() => activeConnection.value
+    ? t('header.currentCluster', {name: activeConnection.value.name})
+    : [t('header.desc'), version.value.tag_name].filter(Boolean).join(' '))
 
 const notification = useNotification()
 const message = useMessage()
@@ -150,20 +155,14 @@ const checkForUpdates = async () => {
 }
 
 onMounted(async () => {
-  emitter.on('selectNode', selectNode)
   emitter.on('changeTitleType', changeTitleType)
 
   app_name.value = await GetAppName()
 
   const v = await GetVersion()
   version.value.tag_name = v
-  subtitle.value = desc + " " + v
   await checkForUpdates()
 })
-
-const selectNode = (node) => {
-  subtitle.value = t('header.currentCluster', { name: node.name })
-}
 
 const changeTitleType = (type) => {
   title_tag.value = type

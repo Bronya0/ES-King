@@ -2,6 +2,7 @@ package service
 
 import (
 	"app/backend/types"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,55 @@ func TestConnectionErrorsAndTLS(t *testing.T) {
 	}
 }
 
+func TestConnectionProbeRejectsUnexpected200AndKeepsActiveCluster(t *testing.T) {
+	var healthCalls atomic.Int32
+	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gateway"+HealthApi {
+			t.Errorf("unexpected probe path %s", r.URL)
+		}
+		healthCalls.Add(1)
+		fmt.Fprint(w, `{"cluster_name":"logs","status":"red"}`)
+	}))
+	defer valid.Close()
+	es := NewESService()
+	t.Cleanup(func() { releaseESConnection(es.active.Load()) })
+	active := es.SetConnect("", valid.URL+"/gateway", "", "", "", false, false, "", "", "", "")
+	if active.Err != "" || active.ConnectionID == "" {
+		t.Fatalf("valid but unhealthy cluster was rejected: %+v", active)
+	}
+	if n := healthCalls.Load(); n != 1 {
+		t.Errorf("opening the connection issued %d probes, want 1", n)
+	}
+	for _, body := range []string{`<html>Proxy login</html>`, `{}`, `{"cluster_name":"logs","status":"login"}`} {
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		if err := es.TestClient(other.URL, "", "", "", false, false, "", "", "", ""); err == "" {
+			t.Errorf("test accepted %q as cluster health", body)
+		}
+		res := es.SetConnect("", other.URL, "", "", "", false, false, "", "", "", "")
+		other.Close()
+		if res.Err == "" || es.active.Load().id != active.ConnectionID {
+			t.Errorf("invalid probe replaced active connection: %+v", res)
+		}
+	}
+}
+
+func TestConnectionRejectsInvalidCAAndTrustsConfiguredCertificate(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"cluster_name":"secure-cluster","status":"green"}`)
+	}))
+	defer server.Close()
+	es := NewESService()
+	if err := es.TestClient(server.URL, "", "", "invalid-ca", true, true, "", "", "", ""); !strings.Contains(err, "CA") {
+		t.Errorf("invalid CA was not rejected: %q", err)
+	}
+	caCert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	if err := es.TestClient(server.URL, "", "", caCert, true, false, "", "", "", ""); err != "" {
+		t.Fatalf("a valid user-supplied CA did not verify the server: %s", err)
+	}
+}
+
 func TestExportPinsConnectionAndRestoreRejectsOldTarget(t *testing.T) {
 	es := NewESService()
 	var destinationRequests, clears atomic.Int32
@@ -57,7 +107,7 @@ func TestExportPinsConnectionAndRestoreRejectsOldTarget(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/test-index/_search" && r.Method == http.MethodPost:
-			if res := es.SetConnect("", destination.URL, "destination", "other", "", false, false, "", "", "", ""); res.Err != "" {
+			if res := installTestConnection(es, destination.URL, "destination", "other"); res.Err != "" {
 				t.Error(res.Err)
 			}
 			fmt.Fprint(w, `{"_scroll_id":"abc","hits":{"total":1,"hits":[{"_source":{"id":9007199254740993}}]}}`)
@@ -72,7 +122,7 @@ func TestExportPinsConnectionAndRestoreRejectsOldTarget(t *testing.T) {
 		}
 	}))
 	defer source.Close()
-	current := es.SetConnect("", source.URL, "source", "secret", "", false, false, "", "", "", "")
+	current := installTestConnection(es, source.URL, "source", "secret")
 	if current.Err != "" {
 		t.Fatal(current.Err)
 	}
@@ -105,7 +155,7 @@ func TestBulkImportPreservesLargeInteger(t *testing.T) {
 	}))
 	defer server.Close()
 	es := NewESService()
-	if res := es.SetConnect("", server.URL, "", "", "", false, false, "", "", "", ""); res.Err != "" {
+	if res := installTestConnection(es, server.URL, "", ""); res.Err != "" {
 		t.Fatal(res.Err)
 	}
 	if result := es.BulkImport("test", "[\n  {\"id\":9007199254740993}\n]"); result.Err != "" {

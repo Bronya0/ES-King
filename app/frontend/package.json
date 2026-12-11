@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "npm run check:i18n && vite build",
     "preview": "vite preview",
+    "test": "node --test",
     "check:i18n": "node scripts/check-i18n.js"
   },
   "dependencies": {

@@ -54,6 +54,43 @@ type SnapshotRepositoryTarget struct {
 	Repository   string `json:"repository"`
 }
 
+type SnapshotRepositoryFailure struct {
+	Repository string `json:"repository"`
+	Reason     string `json:"reason"`
+}
+
+type SnapshotListResp struct {
+	Results  []any                       `json:"results"`
+	Failures []SnapshotRepositoryFailure `json:"failures"`
+	Err      string                      `json:"err"`
+}
+
+type IndexTemplateCreateRequest struct {
+	ConnectionID string `json:"connectionId"`
+	IndexName    string `json:"indexName"`
+	TemplateName string `json:"templateName"`
+	Shards       *int   `json:"shards"`
+	Replicas     *int   `json:"replicas"`
+}
+
+type DocumentTarget struct {
+	ConnectionID string `json:"connectionId"`
+	Index        string `json:"index"`
+	ID           string `json:"id"`
+	Routing      string `json:"routing"`
+}
+
+type DocumentVersion struct {
+	SeqNo       string `json:"seqNo"`
+	PrimaryTerm string `json:"primaryTerm"`
+}
+
+type DocumentDetail struct {
+	JSON    string           `json:"json"`
+	Source  string           `json:"source"`
+	Version *DocumentVersion `json:"version"`
+}
+
 type History struct {
 	Time   int    `json:"timestamp"`
 	Method string `json:"method"`

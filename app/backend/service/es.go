@@ -31,7 +31,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -61,7 +60,7 @@ func (es *ESService) AddDocument(index, doc string) *types.ResultResp {
 	resp, err := conn.client.R().
 		SetBody(doc).
 		SetResult(&result).
-		Post(conn.host + "/" + index + AddDoc)
+		Post(conn.indexURL(index) + AddDoc)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -167,7 +166,7 @@ func (es *ESService) CreateIndex(name string, numberOfShards, numberOfReplicas i
 
 	resp, err := conn.client.R().
 		SetBody(indexConfig).
-		Put(conn.host + "/" + name)
+		Put(conn.indexURL(name))
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -184,7 +183,7 @@ func (es *ESService) GetIndexInfo(indexName string) *types.ResultResp {
 		return &types.ResultResp{Err: noConnectionError}
 	}
 	var result map[string]any
-	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + indexName)
+	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexName))
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -195,21 +194,40 @@ func (es *ESService) GetIndexInfo(indexName string) *types.ResultResp {
 
 }
 
-func (es *ESService) DeleteIndex(indexName string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+// DeleteIndexes applies the exact selection to the connection on which it was confirmed.
+func (es *ESService) DeleteIndexes(connectionID string, indexes []string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
-	var result map[string]any
-	resp, err := conn.client.R().SetResult(&result).Delete(conn.host + "/" + indexName)
+	if len(indexes) == 0 {
+		return &types.ResultResp{Err: "请选择要删除的索引"}
+	}
+	paths := make([]string, 0, len(indexes))
+	seen := make(map[string]bool, len(indexes))
+	for _, index := range indexes {
+		if !isConcreteIndexName(index) {
+			return &types.ResultResp{Err: fmt.Sprintf("不是具体的索引名称: %q", index)}
+		}
+		if !seen[index] {
+			paths = append(paths, url.PathEscape(index))
+			seen[index] = true
+		}
+	}
+	resp, err := conn.client.R().Delete(conn.host + "/" + strings.Join(paths, ","))
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
 	if resp.StatusCode() != http.StatusOK {
 		return &types.ResultResp{Err: responseError(resp)}
 	}
-	return &types.ResultResp{Result: result}
-
+	var result struct {
+		Acknowledged bool `json:"acknowledged"`
+	}
+	if err := json.Unmarshal(resp.Body(), &result); err != nil || !result.Acknowledged {
+		return &types.ResultResp{Err: "集群未确认索引删除，请刷新索引列表核对结果"}
+	}
+	return &types.ResultResp{Result: types.H{"acknowledged": true}}
 }
 
 func (es *ESService) OpenCloseIndex(indexName, now string) *types.ResultResp {
@@ -225,7 +243,7 @@ func (es *ESService) OpenCloseIndex(indexName, now string) *types.ResultResp {
 	if !ok {
 		return &types.ResultResp{Err: "无效的状态参数: " + now}
 	}
-	resp, err := conn.client.R().SetResult(&result).Post(conn.host + "/" + indexName + "/" + action)
+	resp, err := conn.client.R().SetResult(&result).Post(conn.indexURL(indexName) + "/" + action)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -243,7 +261,7 @@ func (es *ESService) GetIndexMappings(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + indexName)
+	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexName))
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -261,7 +279,7 @@ func (es *ESService) MergeSegments(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Post(conn.host + "/" + indexName + ForceMerge)
+	resp, err := conn.client.R().SetResult(&result).Post(conn.indexURL(indexName) + ForceMerge)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -279,7 +297,7 @@ func (es *ESService) Refresh(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Post(conn.host + "/" + indexName + REFRESH)
+	resp, err := conn.client.R().SetResult(&result).Post(conn.indexURL(indexName) + REFRESH)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -296,7 +314,7 @@ func (es *ESService) Flush(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Post(conn.host + "/" + indexName + FLUSH)
+	resp, err := conn.client.R().SetResult(&result).Post(conn.indexURL(indexName) + FLUSH)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -313,7 +331,7 @@ func (es *ESService) CacheClear(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Post(conn.host + "/" + indexName + CacheClear)
+	resp, err := conn.client.R().SetResult(&result).Post(conn.indexURL(indexName) + CacheClear)
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 
@@ -345,7 +363,7 @@ func (es *ESService) GetDoc10(indexName string) *types.ResultResp {
 	resp, err := conn.client.R().
 		SetBody(body).
 		SetResult(&result).
-		Post(conn.host + "/" + indexName + "/_search")
+		Post(conn.indexURL(indexName) + "/_search")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -398,14 +416,17 @@ func (es *ESService) GetClusterSettings() *types.ResultResp {
 	return &types.ResultResp{Result: result}
 }
 
-func (es *ESService) GetIndexSettings(indexName string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+func (es *ESService) GetIndexSettings(connectionID, indexName string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
+	}
+	if !isConcreteIndexName(indexName) {
+		return &types.ResultResp{Err: "请选择一个具体的索引"}
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + indexName)
+	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexName) + "/_settings")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -423,7 +444,7 @@ func (es *ESService) GetIndexAliases(indexNameList []string) *types.ResultResp {
 	var result map[string]any
 
 	indexNames := strings.Join(indexNameList, ",")
-	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + indexNames + "/_alias")
+	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexNames) + "/_alias")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 
@@ -457,7 +478,7 @@ func (es *ESService) GetIndexSegments(indexName string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + indexName)
+	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexName))
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -539,77 +560,6 @@ func (es *ESService) CancelTasks(taskID string) *types.ResultResp {
 		return &types.ResultResp{Err: responseError(resp)}
 	}
 	return &types.ResultResp{Result: result}
-}
-
-// GetSnapshots 获取ES快照列表
-func (es *ESService) GetSnapshots() *types.ResultsResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultsResp{Err: noConnectionError}
-	}
-
-	// 1. 首先获取所有仓库列表
-	var repositories map[string]interface{} // 修改目标类型
-	reposResp, err := conn.client.R().Get(conn.host + "/_snapshot")
-	if err != nil {
-		return &types.ResultsResp{Err: err.Error()}
-	}
-	if reposResp.StatusCode() != http.StatusOK {
-		return &types.ResultsResp{Err: responseError(reposResp)}
-	}
-	err = json.Unmarshal(reposResp.Body(), &repositories) // 直接解析到 map
-	if err != nil {
-		return &types.ResultsResp{Err: err.Error()}
-	}
-
-	// 2. 并发遍历每个仓库获取其快照
-	var (
-		mu           sync.Mutex
-		allSnapshots []any
-		wg           sync.WaitGroup
-	)
-	for repoName := range repositories {
-		wg.Add(1)
-		go func(repo string) {
-			defer wg.Done()
-			var repoResult map[string]interface{}
-			resp, err := conn.client.R().SetResult(&repoResult).Get(conn.host + "/_snapshot/" + repo + "/_all")
-			if err != nil || resp.StatusCode() != http.StatusOK {
-				return
-			}
-
-			// 3. 处理每个快照的数据（带安全类型断言）
-			snapshots, ok := repoResult["snapshots"].([]interface{})
-			if !ok {
-				return
-			}
-			var items []any
-			for _, snap := range snapshots {
-				snapshot, ok := snap.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				state, _ := snapshot["state"].(string)
-				shards, _ := snapshot["shards"].(map[string]interface{})
-				items = append(items, map[string]interface{}{
-					"snapshot":          snapshot["snapshot"],
-					"repository":        repo,
-					"state":             strings.ToUpper(state),
-					"start_time":        snapshot["start_time"],
-					"end_time":          snapshot["end_time"],
-					"indices":           snapshot["indices"],
-					"total_shards":      shards["total"],
-					"successful_shards": shards["successful"],
-				})
-			}
-			mu.Lock()
-			allSnapshots = append(allSnapshots, items...)
-			mu.Unlock()
-		}(repoName)
-	}
-	wg.Wait()
-
-	return &types.ResultsResp{Results: allSnapshots}
 }
 
 // GetSnapshotRepositories 获取所有快照仓库
@@ -999,7 +949,11 @@ func (es *ESService) ExecuteSLMPolicy(policyId string) *types.ResultResp {
 
 type searchExportPage struct {
 	ScrollID string `json:"_scroll_id"`
-	Hits     *struct {
+	TimedOut bool   `json:"timed_out"`
+	Shards   struct {
+		Failed int `json:"failed"`
+	} `json:"_shards"`
+	Hits *struct {
 		Hits []struct {
 			Source json.RawMessage `json:"_source"`
 		} `json:"hits"`
@@ -1012,12 +966,13 @@ func (es *ESService) DownloadESIndex(index, queryDSL, filePath string) *types.Re
 	if conn == nil {
 		return &types.ResultResp{Err: noConnectionError}
 	}
-	if strings.TrimSpace(queryDSL) == "" {
-		queryDSL = `{"match_all": {}}`
-	}
-	var query json.RawMessage
-	if err := json.Unmarshal([]byte(queryDSL), &query); err != nil {
-		return &types.ResultResp{Err: "查询DSL不是合法的JSON: " + err.Error()}
+	query := json.RawMessage(matchAllQuery)
+	if strings.TrimSpace(queryDSL) != "" {
+		var err error
+		query, err = parseQueryClause(queryDSL)
+		if err != nil {
+			return &types.ResultResp{Err: err.Error()}
+		}
 	}
 	if !filepath.IsAbs(filePath) {
 		if !filepath.IsLocal(filePath) {
@@ -1055,7 +1010,7 @@ func (conn *esConnection) writeIndexExport(w io.Writer, index string, query json
 		return err
 	}
 	resp, err := conn.client.R().SetBody(types.H{"size": 10000, "query": query}).
-		Post(conn.host + "/" + url.PathEscape(index) + "/_search?scroll=3m")
+		Post(conn.indexURL(index) + "/_search?scroll=3m")
 	first := true
 	for {
 		if err != nil {
@@ -1070,6 +1025,13 @@ func (conn *esConnection) writeIndexExport(w io.Writer, index string, query json
 		}
 		if page.ScrollID != "" {
 			scrollID = page.ScrollID
+		}
+		// A search can return HTTP 200 with only partial data. Do not publish it as a backup.
+		if page.TimedOut {
+			return fmt.Errorf("搜索超时，结果不完整")
+		}
+		if page.Shards.Failed > 0 {
+			return fmt.Errorf("搜索有 %d 个分片失败，结果不完整", page.Shards.Failed)
 		}
 		if page.Hits == nil || page.Hits.Hits == nil {
 			return fmt.Errorf("搜索响应缺少 hits.hits")
@@ -1102,6 +1064,29 @@ func (conn *esConnection) writeIndexExport(w io.Writer, index string, query json
 
 // ==================== 文档管理 ====================
 
+const matchAllQuery = `{"match_all":{}}`
+
+// parseQueryClause accepts a clause or a search body's "query" field.
+// Keep the JSON raw so that integers aren't rounded through float64.
+func parseQueryClause(raw string) (json.RawMessage, error) {
+	clause := json.RawMessage(raw)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(clause, &fields); err != nil {
+		return nil, fmt.Errorf("查询 DSL 必须是非空 JSON 对象: %w", err)
+	}
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("查询 DSL 必须是非空 JSON 对象")
+	}
+	if wrapped, ok := fields["query"]; ok {
+		var inner map[string]json.RawMessage
+		if err := json.Unmarshal(wrapped, &inner); err != nil || len(inner) == 0 {
+			return nil, fmt.Errorf("query 字段必须是非空 JSON 对象")
+		}
+		return wrapped, nil
+	}
+	return clause, nil
+}
+
 // SearchDocs 分页查询文档，query 为查询子句 JSON（如 {"term":{"a":1}}），也可传整个 {"query":{...}} 会自动解包
 func (es *ESService) SearchDocs(indexName, query string, from, size int) *types.ResultResp {
 	conn := es.active.Load()
@@ -1112,88 +1097,22 @@ func (es *ESService) SearchDocs(indexName, query string, from, size int) *types.
 		"from":             from,
 		"size":             size,
 		"track_total_hits": true,
+		"query":            json.RawMessage(matchAllQuery),
+		"stored_fields":    []string{"_routing"},
+		"_source":          true,
 	}
-	if query != "" {
-		var q any
-		if err := json.Unmarshal([]byte(query), &q); err != nil {
-			return &types.ResultResp{Err: "查询DSL不是合法的JSON: " + err.Error()}
+	if strings.TrimSpace(query) != "" {
+		clause, err := parseQueryClause(query)
+		if err != nil {
+			return &types.ResultResp{Err: err.Error()}
 		}
-		if m, ok := q.(map[string]any); ok {
-			if inner, ok := m["query"]; ok {
-				body["query"] = inner
-			} else {
-				body["query"] = m
-			}
-		}
-	} else {
-		body["query"] = types.H{"match_all": types.H{}}
+		body["query"] = clause
 	}
 	var result map[string]any
 	resp, err := conn.client.R().
 		SetBody(body).
 		SetResult(&result).
-		Post(conn.host + "/" + indexName + "/_search")
-	if err != nil {
-		return &types.ResultResp{Err: err.Error()}
-	}
-	if resp.StatusCode() != http.StatusOK {
-		return &types.ResultResp{Err: responseError(resp)}
-	}
-	return &types.ResultResp{Result: result}
-}
-
-// GetDoc 获取单个文档
-func (es *ESService) GetDoc(indexName, docID string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
-	}
-	var result map[string]any
-	resp, err := conn.client.R().
-		SetResult(&result).
-		Get(conn.host + "/" + indexName + "/_doc/" + url.PathEscape(docID))
-	if err != nil {
-		return &types.ResultResp{Err: err.Error()}
-	}
-	if resp.StatusCode() != http.StatusOK {
-		return &types.ResultResp{Err: responseError(resp)}
-	}
-	return &types.ResultResp{Result: result}
-}
-
-// UpdateDoc 覆盖更新单个文档
-func (es *ESService) UpdateDoc(indexName, docID, doc string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
-	}
-	if !json.Valid([]byte(doc)) {
-		return &types.ResultResp{Err: "文档内容不是合法的JSON"}
-	}
-	var result map[string]any
-	resp, err := conn.client.R().
-		SetBody(doc).
-		SetResult(&result).
-		Put(conn.host + "/" + indexName + "/_doc/" + url.PathEscape(docID))
-	if err != nil {
-		return &types.ResultResp{Err: err.Error()}
-	}
-	if resp.StatusCode() != http.StatusOK && resp.StatusCode() != http.StatusCreated {
-		return &types.ResultResp{Err: responseError(resp)}
-	}
-	return &types.ResultResp{Result: result}
-}
-
-// DeleteDoc 删除单个文档
-func (es *ESService) DeleteDoc(indexName, docID string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
-	}
-	var result map[string]any
-	resp, err := conn.client.R().
-		SetResult(&result).
-		Delete(conn.host + "/" + indexName + "/_doc/" + url.PathEscape(docID))
+		Post(conn.indexURL(indexName) + "/_search")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -1204,28 +1123,26 @@ func (es *ESService) DeleteDoc(indexName, docID string) *types.ResultResp {
 }
 
 // DeleteByQuery 按查询删除文档，query 为查询子句 JSON
-func (es *ESService) DeleteByQuery(indexName, query string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+func (es *ESService) DeleteByQuery(connectionID, indexName, query string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
-	if query == "" {
-		return &types.ResultResp{Err: "按查询删除必须提供查询条件，禁止全量删除"}
+	if !isConcreteIndexName(indexName) {
+		return &types.ResultResp{Err: "请选择一个具体的索引"}
 	}
-	var q any
-	if err := json.Unmarshal([]byte(query), &q); err != nil {
-		return &types.ResultResp{Err: "查询DSL不是合法的JSON: " + err.Error()}
+	if strings.TrimSpace(query) == "" {
+		return &types.ResultResp{Err: "按查询删除必须提供查询条件"}
 	}
-	if m, ok := q.(map[string]any); ok {
-		if inner, ok := m["query"]; ok {
-			q = inner
-		}
+	clause, err := parseQueryClause(query)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
 	var result map[string]any
 	resp, err := conn.client.R().
-		SetBody(types.H{"query": q}).
+		SetBody(types.H{"query": clause}).
 		SetResult(&result).
-		Post(conn.host + "/" + indexName + "/_delete_by_query?wait_for_completion=false")
+		Post(conn.indexURL(indexName) + "/_delete_by_query?wait_for_completion=false")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -1267,11 +1184,9 @@ func (es *ESService) BulkImport(indexName, docs string) *types.ResultResp {
 		ndjson.WriteByte('\n')
 	}
 
-	var result map[string]any
 	resp, err := conn.client.R().
 		SetBody(ndjson.String()).
 		SetHeader("Content-Type", "application/x-ndjson").
-		SetResult(&result).
 		Post(conn.host + "/_bulk")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
@@ -1280,28 +1195,38 @@ func (es *ESService) BulkImport(indexName, docs string) *types.ResultResp {
 		return &types.ResultResp{Err: responseError(resp)}
 	}
 
+	// A HTTP 200 alone does not confirm that the bulk items were written.
+	const unconfirmed = "无法确认批量导入结果，请先核对已写入的文档再重试"
+	type itemResult struct {
+		Status int             `json:"status"`
+		Error  json.RawMessage `json:"error"`
+	}
+	var result struct {
+		Errors *bool                   `json:"errors"`
+		Items  []map[string]itemResult `json:"items"`
+	}
+	if err := json.Unmarshal(resp.Body(), &result); err != nil || result.Errors == nil || len(result.Items) != len(arr) {
+		return &types.ResultResp{Err: unconfirmed}
+	}
 	failed := 0
 	firstErr := ""
-	if items, ok := result["items"].([]any); ok {
-		for _, item := range items {
-			itemMap, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, op := range itemMap {
-				opMap, ok := op.(map[string]any)
-				if !ok {
-					continue
-				}
-				if status, ok := opMap["status"].(float64); ok && status >= 400 {
-					failed++
-					if firstErr == "" {
-						errBytes, _ := json.Marshal(opMap["error"])
-						firstErr = string(errBytes)
-					}
+	for _, item := range result.Items {
+		outcome, ok := item["index"]
+		if !ok || len(item) != 1 || outcome.Status < 200 || outcome.Status > 599 {
+			return &types.ResultResp{Err: unconfirmed}
+		}
+		if outcome.Status >= 300 {
+			failed++
+			if firstErr == "" {
+				firstErr = string(outcome.Error)
+				if firstErr == "" || firstErr == "null" {
+					firstErr = fmt.Sprintf("HTTP %d", outcome.Status)
 				}
 			}
 		}
+	}
+	if *result.Errors != (failed > 0) {
+		return &types.ResultResp{Err: unconfirmed}
 	}
 	summary := types.H{
 		"total":   len(arr),
@@ -1341,7 +1266,7 @@ func (es *ESService) GetFieldTopValues(indexName, field string, size int) *types
 	resp, err := conn.client.R().
 		SetBody(body).
 		SetResult(&result).
-		Post(conn.host + "/" + indexName + "/_search")
+		Post(conn.indexURL(indexName) + "/_search")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -1429,17 +1354,12 @@ func (es *ESService) Reindex(source, dest, query string) *types.ResultResp {
 		return &types.ResultResp{Err: "源索引和目标索引不能为空"}
 	}
 	sourceBody := types.H{"index": source}
-	if query != "" {
-		var q any
-		if err := json.Unmarshal([]byte(query), &q); err != nil {
-			return &types.ResultResp{Err: "查询DSL不是合法的JSON: " + err.Error()}
+	if strings.TrimSpace(query) != "" {
+		clause, err := parseQueryClause(query)
+		if err != nil {
+			return &types.ResultResp{Err: err.Error()}
 		}
-		if m, ok := q.(map[string]any); ok {
-			if inner, ok := m["query"]; ok {
-				q = inner
-			}
-		}
-		sourceBody["query"] = q
+		sourceBody["query"] = clause
 	}
 	body := types.H{
 		"source": sourceBody,
@@ -1474,7 +1394,7 @@ func (es *ESService) UpdateIndexMappings(indexName, mapping string) *types.Resul
 	resp, err := conn.client.R().
 		SetBody(mapping).
 		SetResult(&result).
-		Put(conn.host + "/" + indexName + "/_mapping")
+		Put(conn.indexURL(indexName) + "/_mapping")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
@@ -1485,26 +1405,34 @@ func (es *ESService) UpdateIndexMappings(indexName, mapping string) *types.Resul
 }
 
 // UpdateIndexSettings 更新索引动态设置
-func (es *ESService) UpdateIndexSettings(indexName, settings string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+func (es *ESService) UpdateIndexSettings(connectionID, indexName, settings string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
-	if !json.Valid([]byte(settings)) {
-		return &types.ResultResp{Err: "settings不是合法的JSON"}
+	if !isConcreteIndexName(indexName) {
+		return &types.ResultResp{Err: "请选择一个具体的索引"}
 	}
-	var result map[string]any
+	var changes map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(settings), &changes); err != nil || len(changes) == 0 {
+		return &types.ResultResp{Err: "settings 必须是非空 JSON 对象"}
+	}
 	resp, err := conn.client.R().
 		SetBody(settings).
-		SetResult(&result).
-		Put(conn.host + "/" + indexName + "/_settings")
+		Put(conn.indexURL(indexName) + "/_settings")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 	}
 	if resp.StatusCode() != http.StatusOK {
 		return &types.ResultResp{Err: responseError(resp)}
 	}
-	return &types.ResultResp{Result: result}
+	var result struct {
+		Acknowledged bool `json:"acknowledged"`
+	}
+	if err := json.Unmarshal(resp.Body(), &result); err != nil || !result.Acknowledged {
+		return &types.ResultResp{Err: "集群未确认设置已更新，请重新打开设置核对结果"}
+	}
+	return &types.ResultResp{Result: types.H{"acknowledged": true}}
 }
 
 // ==================== ILM 索引生命周期管理 ====================
@@ -1590,10 +1518,10 @@ func (es *ESService) DeleteILMPolicy(policyId string) *types.ResultResp {
 // ==================== 索引模板 ====================
 
 // GetIndexTemplates 获取所有索引模板（支持 ES 7.8+ _index_template 与旧版本 _template）
-func (es *ESService) GetIndexTemplates() *types.ResultsResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultsResp{Err: noConnectionError}
+func (es *ESService) GetIndexTemplates(connectionID string) *types.ResultsResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultsResp{Err: err.Error()}
 	}
 	var result map[string]any
 	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/_index_template")
@@ -1656,10 +1584,10 @@ func (es *ESService) GetIndexTemplates() *types.ResultsResp {
 }
 
 // CreateIndexTemplate 创建或更新索引模板，body 为完整模板 JSON
-func (es *ESService) CreateIndexTemplate(name, body string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+func (es *ESService) CreateIndexTemplate(connectionID, name, body string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
 	if name == "" || body == "" {
 		return &types.ResultResp{Err: "模板名称和内容不能为空"}
@@ -1697,10 +1625,10 @@ func (es *ESService) CreateIndexTemplate(name, body string) *types.ResultResp {
 }
 
 // DeleteIndexTemplate 删除索引模板
-func (es *ESService) DeleteIndexTemplate(name string) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
+func (es *ESService) DeleteIndexTemplate(connectionID, name string) *types.ResultResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultResp{Err: err.Error()}
 	}
 	if name == "" {
 		return &types.ResultResp{Err: "模板名称不能为空"}
@@ -1732,10 +1660,10 @@ func (es *ESService) DeleteIndexTemplate(name string) *types.ResultResp {
 }
 
 // GetComponentTemplates 获取所有组件模板
-func (es *ESService) GetComponentTemplates() *types.ResultsResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultsResp{Err: noConnectionError}
+func (es *ESService) GetComponentTemplates(connectionID string) *types.ResultsResp {
+	conn, err := es.connectionForID(connectionID)
+	if err != nil {
+		return &types.ResultsResp{Err: err.Error()}
 	}
 	var result map[string]any
 	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/_component_template")
@@ -1765,105 +1693,6 @@ func (es *ESService) GetComponentTemplates() *types.ResultsResp {
 		}
 	}
 	return &types.ResultsResp{Results: data}
-}
-
-// CreateIndexFromTemplate 基于索引模板创建索引，合并模板中的 settings 和 mappings
-func (es *ESService) CreateIndexFromTemplate(indexName, templateName string, numberOfShards, numberOfReplicas int) *types.ResultResp {
-	conn := es.active.Load()
-	if conn == nil {
-		return &types.ResultResp{Err: noConnectionError}
-	}
-	if indexName == "" || templateName == "" {
-		return &types.ResultResp{Err: "索引名和模板名不能为空"}
-	}
-
-	var tplResult map[string]any
-	resp, err := conn.client.R().
-		SetResult(&tplResult).
-		Get(conn.host + "/_index_template/" + url.PathEscape(templateName))
-	if err != nil {
-		return &types.ResultResp{Err: err.Error()}
-	}
-	if resp.StatusCode() != http.StatusOK {
-		if strings.Contains(string(resp.Body()), "invalid_index_name_exception") {
-			// 旧版 ES (<7.8) 回退至 /_template/{name}
-			var legacyTpl map[string]any
-			resp, err = conn.client.R().
-				SetResult(&legacyTpl).
-				Get(conn.host + "/_template/" + url.PathEscape(templateName))
-			if err != nil {
-				return &types.ResultResp{Err: err.Error()}
-			}
-			if resp.StatusCode() != http.StatusOK {
-				return &types.ResultResp{Err: responseError(resp)}
-			}
-			if tplObj, ok := legacyTpl[templateName].(map[string]any); ok {
-				body := types.H{}
-				settings := types.H{
-					"number_of_shards":   numberOfShards,
-					"number_of_replicas": numberOfReplicas,
-				}
-				if s, ok := tplObj["settings"].(map[string]any); ok {
-					for k, v := range s {
-						settings[k] = v
-					}
-				}
-				if m, ok := tplObj["mappings"]; ok && m != nil {
-					body["mappings"] = m
-				}
-				body["settings"] = settings
-				var createResult map[string]any
-				resp, err = conn.client.R().
-					SetBody(body).
-					SetResult(&createResult).
-					Put(conn.host + "/" + indexName)
-				if err != nil {
-					return &types.ResultResp{Err: err.Error()}
-				}
-				if resp.StatusCode() != http.StatusOK {
-					return &types.ResultResp{Err: responseError(resp)}
-				}
-				return &types.ResultResp{Result: createResult}
-			}
-		}
-		return &types.ResultResp{Err: responseError(resp)}
-	}
-
-	body := types.H{}
-	settings := types.H{
-		"number_of_shards":   numberOfShards,
-		"number_of_replicas": numberOfReplicas,
-	}
-	if templates, ok := tplResult["index_templates"].([]any); ok && len(templates) > 0 {
-		if tplMap, ok := templates[0].(map[string]any); ok {
-			if indexTemplate, ok := tplMap["index_template"].(map[string]any); ok {
-				if tpl, ok := indexTemplate["template"].(map[string]any); ok {
-					if s, ok := tpl["settings"].(map[string]any); ok {
-						for k, v := range s {
-							settings[k] = v
-						}
-					}
-					if m, ok := tpl["mappings"]; ok && m != nil {
-						body["mappings"] = m
-					}
-				}
-			}
-		}
-	}
-	body["settings"] = settings
-
-	var result map[string]any
-	resp, err = conn.client.R().
-		SetBody(body).
-		SetResult(&result).
-		Put(conn.host + "/" + indexName)
-	if err != nil {
-		return &types.ResultResp{Err: err.Error()}
-	}
-	if resp.StatusCode() != http.StatusOK {
-		return &types.ResultResp{Err: responseError(resp)}
-	}
-	return &types.ResultResp{Result: result}
 }
 
 // ==================== 分片与诊断 ====================

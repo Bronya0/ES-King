@@ -163,7 +163,7 @@ import emitter from "../utils/eventBus";
 import {activeConnectionId} from "../utils/connection";
 
 import JSONEditor from 'jsoneditor';
-import '../assets/css/jsoneditor.min.css'
+import 'jsoneditor/dist/jsoneditor.min.css'
 import 'jsoneditor/src/js/ace/theme-jsoneditor';
 import 'ace-builds/src-noconflict/mode-text'
 import 'ace-builds/src-noconflict/ext-language_tools'
@@ -797,6 +797,10 @@ const exampleList = computed(() => [
 <style>
 .editarea, .json_view {
   height: 72dvh;
+}
+
+.editarea .jsoneditor {
+  border-color: darkgrey;
 }
 
 .ace_editor:not(.ace_focus) .ace_cursor {

@@ -27,8 +27,8 @@
       <n-tab-pane name="indexTemplate" :tab="t('templates.tabIndexTemplate')">
         <n-flex vertical>
           <n-flex align="center">
-            <n-button :render-icon="renderIcon(RefreshOutlined)" text @click="getTemplates">{{ t('common.refresh') }}</n-button>
-            <n-button :render-icon="renderIcon(AddFilled)" @click="openCreateTpl">{{ t('templates.createTemplate') }}</n-button>
+            <n-button :render-icon="renderIcon(RefreshOutlined)" :disabled="!activeConnectionId" text @click="getTemplates">{{ t('common.refresh') }}</n-button>
+            <n-button :render-icon="renderIcon(AddFilled)" :disabled="!activeConnectionId" @click="openCreateTpl">{{ t('templates.createTemplate') }}</n-button>
           </n-flex>
           <n-spin :show="tplLoading" :description="t('app.loading')">
             <n-data-table
@@ -47,7 +47,7 @@
       <n-tab-pane name="componentTemplate" :tab="t('templates.tabComponentTemplate')">
         <n-flex vertical>
           <n-flex align="center">
-            <n-button :render-icon="renderIcon(RefreshOutlined)" text @click="getComponentTemplates">
+            <n-button :render-icon="renderIcon(RefreshOutlined)" :disabled="!activeConnectionId" text @click="getComponentTemplates">
               {{ t('common.refresh') }}
             </n-button>
           </n-flex>
@@ -78,7 +78,9 @@
     </n-modal>
 
     <!-- 创建模板 -->
-    <n-modal v-model:show="createForm.show" preset="card" :title="t('templates.createTemplate')" style="width: 640px; text-align: left;">
+    <n-modal v-model:show="createForm.show" preset="card" :title="t('templates.createTemplate')"
+             :mask-closable="!createForm.saving" :close-on-esc="!createForm.saving" :closable="!createForm.saving"
+             style="width: 640px; text-align: left;">
       <n-form label-placement="top">
         <n-form-item :label="t('templates.tplName')">
           <n-input v-model:value="createForm.name" placeholder="my-template"/>
@@ -91,7 +93,7 @@
       </n-form>
       <template #footer>
         <n-flex justify="end">
-          <n-button @click="createForm.show = false">{{ t('common.cancel') }}</n-button>
+          <n-button :disabled="createForm.saving" @click="createForm.show = false">{{ t('common.cancel') }}</n-button>
           <n-button type="primary" :loading="createForm.saving" @click="submitCreateTpl">{{ t('common.save') }}</n-button>
         </n-flex>
       </template>
@@ -101,8 +103,8 @@
 
 <script setup>
 import {useI18n} from 'vue-i18n'
-import {computed, h, onMounted, ref} from "vue";
-import emitter from "../utils/eventBus";
+import {computed, h, ref, watch} from 'vue'
+import {activeConnectionId} from '../utils/connection'
 import {NButton, NTag, useDialog, useMessage} from 'naive-ui'
 import {refColumns, renderIcon} from "../utils/common";
 import {AddFilled, RefreshOutlined} from "@vicons/material";
@@ -121,21 +123,30 @@ const dialog = useDialog()
 const tplData = ref([])
 const tplLoading = ref(false)
 
-const getTemplates = async () => {
-  tplLoading.value = true
+const latestLoads = new WeakMap()
+const loadList = async (load, data, loading) => {
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  const token = Symbol()
+  latestLoads.set(loading, token)
+  const isCurrent = () => connectionId === activeConnectionId.value && latestLoads.get(loading) === token
+  loading.value = true
   try {
-    const res = await GetIndexTemplates()
+    const res = await load(connectionId)
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
-      tplData.value = res.results || []
+      data.value = (res.results || []).map(row => ({...row, connectionId}))
     }
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    tplLoading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
+
+const getTemplates = () => loadList(GetIndexTemplates, tplData, tplLoading)
 
 const detail = ref({
   show: false,
@@ -144,6 +155,7 @@ const detail = ref({
 })
 
 const viewTemplateDetail = (row) => {
+  if (row.connectionId !== activeConnectionId.value) return
   const body = {
     index_patterns: row.index_patterns,
     composed_of: row.composed_of,
@@ -158,57 +170,80 @@ const viewTemplateDetail = (row) => {
   }
 }
 
-const createForm = ref({
+const emptyCreateForm = () => ({
   show: false,
+  connectionId: '',
   name: '',
   body: '',
   saving: false,
 })
+const createForm = ref(emptyCreateForm())
 
 const openCreateTpl = () => {
-  createForm.value.show = true
+  const connectionId = activeConnectionId.value
+  if (!connectionId) return
+  createForm.value = {...createForm.value, show: true, connectionId}
 }
 
 const submitCreateTpl = async () => {
-  if (!createForm.value.name) {
+  const draft = createForm.value
+  const {connectionId, name, body} = draft
+  const isCurrent = () => draft === createForm.value && connectionId === activeConnectionId.value
+  if (!connectionId || !isCurrent() || draft.saving) return
+  if (!name.trim()) {
     message.warning(t('templates.inputTplName'))
     return
   }
-  createForm.value.saving = true
+  draft.saving = true
   try {
-    const res = await CreateIndexTemplate(createForm.value.name, createForm.value.body)
+    const res = await CreateIndexTemplate(connectionId, name.trim(), body)
+    if (!isCurrent()) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
       message.success(t('templates.tplCreated'))
-      createForm.value.show = false
-      createForm.value.name = ''
-      createForm.value.body = ''
+      createForm.value = emptyCreateForm()
       await getTemplates()
     }
   } catch (e) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    createForm.value.saving = false
+    if (isCurrent()) draft.saving = false
   }
 }
 
-const deleteTemplate = (name) => {
-  dialog.warning({
+let deleteDialog = null
+const deleteTemplate = ({name, connectionId}) => {
+  const isCurrent = () => connectionId === activeConnectionId.value
+  if (!isCurrent() || deleteDialog) return
+  const confirmation = dialog.warning({
     title: t('common.warning'),
     content: t('templates.confirmDeleteTpl', {name}),
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
+    onAfterLeave: () => {
+      if (deleteDialog === confirmation) deleteDialog = null
+    },
     onPositiveClick: async () => {
-      const res = await DeleteIndexTemplate(name)
-      if (res.err !== "") {
-        message.error(res.err)
-      } else {
+      if (!isCurrent()) return
+      try {
+        const res = await DeleteIndexTemplate(connectionId, name)
+        if (!isCurrent()) return
+        if (res.err !== "") {
+          message.error(res.err)
+          return false
+        }
         message.success(t('templates.tplDeleted'))
         await getTemplates()
+      } catch (e) {
+        if (isCurrent()) {
+          message.error(e.message)
+          return false
+        }
       }
     }
   })
+  deleteDialog = confirmation
 }
 
 const renderPatternList = (patterns) => {
@@ -232,7 +267,7 @@ const tplColumns = computed(() => refColumns([
     render: (row) => h('div', {style: 'display: flex; gap: 8px;'}, [
       h(NButton, {size: 'small', quaternary: true, type: 'info', onClick: () => viewTemplateDetail(row)},
           {default: () => t('common.details')}),
-      h(NButton, {size: 'small', quaternary: true, type: 'error', onClick: () => deleteTemplate(row.name)},
+      h(NButton, {size: 'small', quaternary: true, type: 'error', onClick: () => deleteTemplate(row)},
           {default: () => t('common.delete')}),
     ])
   },
@@ -242,23 +277,10 @@ const tplColumns = computed(() => refColumns([
 const compData = ref([])
 const compLoading = ref(false)
 
-const getComponentTemplates = async () => {
-  compLoading.value = true
-  try {
-    const res = await GetComponentTemplates()
-    if (res.err !== "") {
-      message.error(res.err)
-    } else {
-      compData.value = res.results || []
-    }
-  } catch (e) {
-    message.error(e.message)
-  } finally {
-    compLoading.value = false
-  }
-}
+const getComponentTemplates = () => loadList(GetComponentTemplates, compData, compLoading)
 
 const viewComponentDetail = (row) => {
+  if (row.connectionId !== activeConnectionId.value) return
   detail.value = {
     show: true,
     title: row.name,
@@ -280,18 +302,18 @@ const compColumns = computed(() => refColumns([
 ]))
 
 // ==================== 生命周期 ====================
-const selectNode = async () => {
+watch(activeConnectionId, () => {
   tplData.value = []
   compData.value = []
-  await getTemplates()
-  await getComponentTemplates()
-}
-
-onMounted(() => {
-  emitter.on('selectNode', selectNode)
+  tplLoading.value = false
+  compLoading.value = false
+  detail.value.show = false
+  createForm.value = emptyCreateForm()
+  deleteDialog?.destroy()
+  deleteDialog = null
   getTemplates()
   getComponentTemplates()
-})
+}, {immediate: true, flush: 'sync'})
 </script>
 
 <style scoped>
