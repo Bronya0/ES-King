@@ -539,8 +539,11 @@ const submitAddDoc = async () => {
     return
   }
   addDoc.value.saving = true
+  // 记下点击时的集群：等回来时集群已经换了就不提示成在新集群上的结果。
+  const connectionId = activeConnectionId.value
   try {
     const res = await AddDocument(browseIndex.value, addDoc.value.doc)
+    if (!requireCurrentConnection(connectionId)) return
     if (res.err !== "") {
       message.error(res.err)
     } else {
@@ -731,9 +734,11 @@ const importDocs = async () => {
   const {count, raw, csvDocs} = importPreview.value
   if (!count || importLoading.value) return
   importLoading.value = true
+  const connectionId = activeConnectionId.value
   try {
     const docsJSON = csvDocs ? JSON.stringify(csvDocs) : raw
     const res = await BulkImport(importIndex.value, docsJSON)
+    if (!requireCurrentConnection(connectionId)) return
     if (res.err !== "") {
       message.error(res.err)
       return

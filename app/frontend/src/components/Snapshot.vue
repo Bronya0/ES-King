@@ -560,7 +560,7 @@ const getRestoreStatus = () => loadClusterData(restoreStatusLoading, GetSnapshot
   const data = res.result || {}
   const list = []
   for (const [indexName, info] of Object.entries(data)) {
-    const shards = info.shards || []
+    const shards = info?.shards || []
     for (const shard of shards) {
       list.push({
         index: indexName,

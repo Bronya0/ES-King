@@ -47,6 +47,11 @@ import (
 	apptypes "app/backend/types"
 )
 
+// krbReloginCooldown 是取票失败后重新登录的最小间隔。
+// TGT 到期后本地取票就会失败、请求根本发不出去，服务端不会回 401，刷新逻辑接不到；
+// 所以这里主动重登一次。加这个间隔是为了避免 KDC 持续不可用时每个请求都去登录。
+const krbReloginCooldown = 30 * time.Second
+
 // applyESAuth 往已经配好超时和 TLS 的客户端上装认证。
 // shareBudget 为 true 时，登录和后续 HTTP 共用 budget（测试连接）；
 // 为 false 时，登录单独占用 budget，HTTP 超时保持调用方设置的值。
@@ -234,6 +239,8 @@ type krbSession struct {
 	kt       *keytab.Keytab
 	cfg      *config.Config
 	budget   time.Duration
+	// lastLogin 记录最近一次登录尝试的时间（成功失败都算），用于控制重登频率。
+	lastLogin time.Time
 }
 
 func newKrbSession(conn apptypes.Connect, budget time.Duration) (*krbSession, error) {
@@ -295,6 +302,7 @@ func (s *krbSession) loginLocked() error {
 	if s.dead {
 		return errors.New("Kerberos 连接已关闭")
 	}
+	s.lastLogin = time.Now()
 	// FAST 需要另一套密钥做装甲，keytab 登录在多数 KDC 上必须关掉。
 	cl := client.NewWithKeytab(s.username, s.realm, s.kt, s.cfg, client.DisablePAFXFAST(true))
 	if err := loginWithin(cl, s.budget); err != nil {
@@ -304,6 +312,8 @@ func (s *krbSession) loginLocked() error {
 		s.cl.Destroy()
 	}
 	s.cl = cl
+	// 每次登录都推进 epoch：已经在途的请求拿的是旧凭据，别再触发一次刷新。
+	s.epoch++
 	return nil
 }
 
@@ -319,6 +329,14 @@ func (s *krbSession) mint() (krbMint, error) {
 		}
 	}
 	tkt, key, err := s.cl.GetServiceTicket(s.spn)
+	if err != nil && time.Since(s.lastLogin) >= krbReloginCooldown {
+		// TGT 或服务票过期时本地取票就会失败，不会有 401 让 refresh 接手。
+		// 重登一次再取；刚登录过就不试，避免把登录当重试手段。
+		if loginErr := s.loginLocked(); loginErr != nil {
+			return krbMint{}, fmt.Errorf("获取服务票失败: %v；重新登录失败: %v", err, loginErr)
+		}
+		tkt, key, err = s.cl.GetServiceTicket(s.spn)
+	}
 	if err != nil {
 		return krbMint{}, fmt.Errorf("获取服务票失败: %v", err)
 	}
@@ -383,11 +401,7 @@ func (s *krbSession) refresh(seen int) error {
 		s.cl.Destroy()
 		s.cl = nil
 	}
-	if err := s.loginLocked(); err != nil {
-		return err
-	}
-	s.epoch++
-	return nil
+	return s.loginLocked()
 }
 
 func closeESClient(c *resty.Client) {

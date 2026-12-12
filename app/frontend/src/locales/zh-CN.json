@@ -364,6 +364,7 @@
     "colTotalShards": "总分片",
     "colSuccessShards": "成功分片",
     "colPolicyId": "策略ID",
+    "colPolicyRepo": "仓库",
     "colSchedule": "调度计划",
     "colSnapshotNameTemplate": "快照名称模板",
     "colNextExec": "下次执行",

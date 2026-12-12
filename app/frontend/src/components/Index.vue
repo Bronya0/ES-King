@@ -433,6 +433,8 @@ watch(activeConnectionId, () => {
   CreateIndexDrawerVisible.value = false
   ++settingsRequest
   settingsModal.value = emptySettingsModal()
+  // 换集群后清空列表，但已连上的集群不用再等用户手点一次搜索。
+  if (activeConnectionId.value) search()
 }, {flush: 'sync'})
 
 const getType = (value) => {

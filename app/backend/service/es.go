@@ -443,8 +443,22 @@ func (es *ESService) GetIndexAliases(indexNameList []string) *types.ResultResp {
 	}
 	var result map[string]any
 
-	indexNames := strings.Join(indexNameList, ",")
-	resp, err := conn.client.R().SetResult(&result).Get(conn.indexURL(indexNames) + "/_alias")
+	// 逐个索引名转义再用字面逗号拼接：整体转义会把逗号变成 %2C，
+	// 一旦中间层不把 %2C 还原或不认这种多索引写法，就会报 index_not_found。
+	paths := make([]string, 0, len(indexNameList))
+	seen := make(map[string]bool, len(indexNameList))
+	for _, index := range indexNameList {
+		index = strings.TrimSpace(index)
+		if index == "" || seen[index] {
+			continue
+		}
+		paths = append(paths, url.PathEscape(index))
+		seen[index] = true
+	}
+	if len(paths) == 0 {
+		return &types.ResultResp{Result: map[string]any{}}
+	}
+	resp, err := conn.client.R().SetResult(&result).Get(conn.host + "/" + strings.Join(paths, ",") + "/_alias")
 	if err != nil {
 		return &types.ResultResp{Err: err.Error()}
 
@@ -454,18 +468,24 @@ func (es *ESService) GetIndexAliases(indexNameList []string) *types.ResultResp {
 	}
 	alias := make(map[string]any)
 	for name, obj := range result {
-		if aliases, ok := obj.(map[string]any)["aliases"]; ok {
-			names := make([]string, 0)
-			aliases, ok := aliases.(map[string]any)
-			if !ok {
-				continue
-			}
-			for aliasName := range aliases {
-				names = append(names, aliasName)
-			}
-			if len(names) > 0 {
-				alias[name] = strings.Join(names, ",")
-			}
+		entry, ok := obj.(map[string]any)
+		if !ok {
+			continue
+		}
+		aliases, ok := entry["aliases"]
+		if !ok {
+			continue
+		}
+		aliasMap, ok := aliases.(map[string]any)
+		if !ok {
+			continue
+		}
+		names := make([]string, 0, len(aliasMap))
+		for aliasName := range aliasMap {
+			names = append(names, aliasName)
+		}
+		if len(names) > 0 {
+			alias[name] = strings.Join(names, ",")
 		}
 	}
 	return &types.ResultResp{Result: alias}
