@@ -8,3 +8,4 @@ build/bin
 /app/build/bin
 /app/app
 /app/app.exe
+.tmp/
