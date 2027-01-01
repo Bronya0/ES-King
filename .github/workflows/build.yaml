@@ -15,8 +15,15 @@ jobs:
   build-windows:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest]  # amd64/x64
+        include:
+          - os: windows-latest
+            arch: x64
+            platform: windows/amd64
+          - os: windows-latest
+            arch: arm64
+            platform: windows/arm64
 
     steps:
       - name: Checkout
@@ -42,11 +49,12 @@ jobs:
         run: |
           go install github.com/wailsapp/wails/v2/cmd/wails@latest
           cd ${{ env.APP_WORKING_DIRECTORY }}
-          wails build -ldflags="-X 'app/backend/common.Version=${{ github.ref_name }}'" -webview2 download -o ${{ env.APP_NAME }}.exe
+          wails build -ldflags="-X 'app/backend/common.Version=${{ github.ref_name }}'" -platform ${{ matrix.platform }} -webview2 download -o ${{ env.APP_NAME }}.exe
+          if ($LASTEXITCODE) { exit 1 }
           cd ..
           copy readme.md app\build\bin\
           copy LICENSE app\build\bin\
-          & "C:\Program Files\7-Zip\7z.exe" a -t7z "${{ env.APP_NAME }}-${{ github.ref_name }}-windows-x64.7z" ".\app\build\bin\*" -r
+          & "C:\Program Files\7-Zip\7z.exe" a -t7z "${{ env.APP_NAME }}-${{ github.ref_name }}-windows-${{ matrix.arch }}.7z" ".\app\build\bin\*" -r
           
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v1
